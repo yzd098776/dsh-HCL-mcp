@@ -98,6 +98,31 @@ def command_echo_present(text: str, command: str) -> bool:
     return False
 
 
+_PROMPT_LINE = re.compile(
+    r"(?:^|\n)(?P<prompt><[^<>\r\n]{1,128}>|\[[^\[\]\r\n]{1,160}\])"
+    r"(?P<suffix>[^\r\n]*)"
+)
+
+
+def response_interleaved(text: str, command: str) -> bool:
+    """Whether one response contains administrative traffic from another client.
+
+    HCL's telnet bridge multiplexes every client onto the one device console.
+    Two complete prompts, or a prompt followed by text that is not this command's
+    own echo, cannot come from a single command/response pair.  Such a body must
+    never be parsed as this request's answer.
+    """
+
+    matches = list(_PROMPT_LINE.finditer(text))
+    if len(matches) > 1:
+        return True
+    for match in matches:
+        suffix = match.group("suffix").strip()
+        if suffix and not command_echo_present(suffix, command):
+            return True
+    return False
+
+
 def ensure_user_view(channel):
     """Leave any configuration view, tolerating Comware's rejection in user view.
 
@@ -224,6 +249,12 @@ class PersistentConsole:
         self.history = []
         self.partial_output = b""
         self.failed = False
+        self.guard = None
+        self.target_identity = None
+        self.lease_epoch = None
+        self.external_client_count = None
+        self.console_shared = False
+        self.exclusive_consumer_verified = False
 
     def _receive(self, *, confirmation=False, initial=b""):
         answer = "Y" if confirmation is True else confirmation
@@ -304,9 +335,15 @@ class PersistentConsole:
                     code="stale_output_limit",
                     detail={"stage": "drain"},
                 )
+            if self.guard is not None:
+                # Runs after the drain and before the first command byte, so a
+                # refused identity is provably not_sent.
+                self.guard.before_command(self)
             self.session.send(command)
             sent = True
             raw = self._receive(confirmation=confirmation)
+            if self.guard is not None:
+                self.guard.after_command(self, command, raw)
             text = clean_text(raw)
             if not command_echo_present(text, command):
                 raise ConsoleError(

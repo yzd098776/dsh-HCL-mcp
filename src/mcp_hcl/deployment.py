@@ -18,6 +18,12 @@ from mcp_hcl.acl_semantics import (
 from mcp_hcl.cli_session import PROMPT, PersistentConsole, ensure_user_view
 from mcp_hcl.console import ConsoleError, resolve_endpoint
 from mcp_hcl.gui_relay import rejected
+from mcp_hcl.live_target import (
+    TargetResolver,
+    load_staged_bindings,
+    make_guard,
+    target_summary,
+)
 from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.services import Acl
 from mcp_hcl.startup import StartupConfig
@@ -120,21 +126,39 @@ class Deployment:
         self.runtime = RuntimeBinding(
             log_root=(Path(self.catalog.installation) / "Log" / "HCLLog" if self.catalog else None)
         )
+        self.resolver = TargetResolver(self.store, runtime=self.runtime, native=self.native_mode)
         self.startup = StartupConfig(config_text)
 
     def open_channel(self, document, binding, topology, expected_uuid=None):
-        target = self.runtime.resolve(document, binding, topology) if self.native_mode else None
-        if target is not None and expected_uuid is not None and target["vm_uuid"] != expected_uuid:
-            raise ConsoleError(
-                "Recovery target VM identity changed", code="recovery_target_changed"
+        # A test or caller may replace ``runtime``/``native_mode`` after
+        # construction; the shared resolver must observe the same runtime.
+        self.resolver.runtime = self.runtime
+        self.resolver.native = self.native_mode
+        target = (
+            self.resolver.bind(
+                document,
+                binding,
+                topology,
+                expected_uuid=expected_uuid,
+                verify_listener=True,
             )
+            if self.native_mode
+            else None
+        )
         # HCL's SimwareClient holds the device pipe's only read handle and
         # republishes the console as telnet 30000 + device, so the live console is
         # the telnet endpoint; the pipe name itself is never openable here.
-        channel = self.session_factory(resolve_endpoint(topology, binding["device_id"]))
+        address = (
+            target.get("endpoint")
+            if target is not None
+            else resolve_endpoint(topology, binding["device_id"])
+        )
+        channel = self.session_factory(address)
         if target is not None:
             try:
-                channel.target_identity = self.runtime.verify_pipe(channel, target)
+                identity = self.resolver.verify_channel(channel, target)
+                channel.target_identity = identity
+                channel.guard = make_guard(self.resolver, identity, native=True)
             except Exception:
                 channel.close()
                 raise
@@ -149,26 +173,7 @@ class Deployment:
 
     def bindings(self, project_path):
         doc = self.store._open(project_path)
-        if not doc.directory.is_relative_to(self.store.output_root):
-            raise ValueError("Only staged projects may be deployed")
-        path = doc.directory / "MCPArtifacts/bindings.json"
-        stage = doc.directory / "MCPArtifacts/stage-receipt.json"
-        for p in (path, stage):
-            if not p.is_file() or p.is_symlink():
-                raise ValueError("Fresh stage/bindings receipts are required")
-        metadata = json.loads(stage.read_text(encoding="utf-8"))
-        if Path(metadata["project_file"]).resolve() != doc.net_path:
-            raise ValueError("Stage identity mismatch")
-        data = json.loads(path.read_text(encoding="utf-8"))["devices"]
-        actual = {d["name"]: d for d in doc.summary()["devices"]}
-        if len({d["plan_id"] for d in data}) != len(data):
-            raise ValueError("Duplicate staged device binding")
-        for binding in data:
-            if actual.get(binding["name"], {}).get("device_id") != binding["device_id"]:
-                raise ValueError("Device binding does not match the staged .net")
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", binding["plan_id"]):
-                raise ValueError("Invalid plan ID")
-        return doc, {d["plan_id"]: d for d in data}
+        return doc, load_staged_bindings(self.store, doc)
 
     def _directory(self, operation):
         directory = self.store.output_root / ".deployment-receipts" / operation
@@ -440,6 +445,11 @@ class Deployment:
             "errors": []
             if complete
             else [{"code": "deployment_failed", "message": error or "No verified deployment"}],
+            "live_targets": {
+                device: target_summary(channel.target_identity)
+                for device, channel in channels.items()
+                if getattr(channel, "target_identity", None)
+            },
         }
         if failure_detail is not None:
             result["errors"][0]["detail"] = failure_detail
@@ -473,6 +483,9 @@ class Deployment:
             "status": "verified" if native else "output_received",
             "backup_id": operation,
             "backup": result,
+            "live_target": target_summary(channel.target_identity)
+            if getattr(channel, "target_identity", None)
+            else None,
             "backup_verified": native,
             "protocol_backup_verified": True,
             "verified_scope": "native_backup_and_restore_preflight_only"
@@ -514,6 +527,9 @@ class Deployment:
         return {
             "status": "verified" if native else "output_received",
             "restore": result,
+            "live_target": target_summary(channel.target_identity)
+            if getattr(channel, "target_identity", None)
+            else None,
             "rollback_verified": native,
             "protocol_rollback_verified": True,
             "verified_scope": "running_configuration_restored_only"
@@ -552,6 +568,9 @@ class Deployment:
         return {
             "status": ("verified" if native else "output_received") if verified else "unverified",
             "operation_id": operation,
+            "live_target": target_summary(channel.target_identity)
+            if getattr(channel, "target_identity", None)
+            else None,
             "verified_scope": "measured_ping_statistics_only"
             if native
             else "synthetic_ping_statistics_only",

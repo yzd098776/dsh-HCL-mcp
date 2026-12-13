@@ -12,6 +12,7 @@ from mcp_hcl.cli_session import PROMPT, PersistentConsole, clean_text
 from mcp_hcl.console import ConsoleError, resolve_endpoint
 from mcp_hcl.deployment import Deployment
 from mcp_hcl.gui_relay import rejected
+from mcp_hcl.live_target import TargetResolver, make_guard, target_summary
 from mcp_hcl.readback import ReadbackError, interface_states, qos_definitions, vlan_database
 from mcp_hcl.runtime_binding import RuntimeBinding
 
@@ -60,6 +61,9 @@ class Inspection:
             lambda pipe: PersistentConsole(pipe, store.output_root / ".console-leases")
         )
         self.staged = Deployment(store)
+        self.resolver = TargetResolver(
+            store, runtime=self.runtime, native=self.native_dependencies
+        )
 
     def read(self, kind, project_path, topology, device="", only_linked=False):
         if not self.writes_enabled:
@@ -114,17 +118,26 @@ class Inspection:
             # Validate every target before sending the first command. A stage
             # binding alone does not identify the currently running guest.
             targets = {
-                identifier: self.runtime.resolve(document, binding, topology)
+                identifier: self.resolver.bind(
+                    document, binding, topology, verify_listener=True
+                )
                 for identifier, binding in selected
             }
             for identifier, binding in selected:
+                target = targets[identifier]
                 # The device pipe is read-exclusively by HCL's SimwareClient, which
                 # republishes it as the telnet console HCL's own GUI uses.
-                pipe = resolve_endpoint(topology, binding["device_id"])
+                pipe = target.get("endpoint") or resolve_endpoint(
+                    topology, binding["device_id"]
+                )
                 channel = self.session_factory(pipe)
                 channels.append((identifier, channel))
                 with channel:
-                    identity = self.runtime.verify_pipe(channel, targets[identifier])
+                    identity = self.resolver.verify_channel(channel, target)
+                    channel.target_identity = identity
+                    channel.guard = make_guard(
+                        self.resolver, identity, native=self.native_dependencies
+                    )
                     replies = [channel.exchange(command) for command in QUERIES[kind]]
                     bodies = [
                         reply_body(reply, command) for reply, command in zip(replies, QUERIES[kind])
@@ -156,6 +169,7 @@ class Inspection:
                             "name": binding["name"],
                             "model": binding["model"],
                             "identity": identity,
+                            "live_target": target_summary(identity),
                             "native_readback_verified": native,
                             **parsed,
                         }

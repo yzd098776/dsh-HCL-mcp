@@ -290,6 +290,58 @@ def _validate_command(command: str) -> str:
     return command.strip()
 
 
+_READ_ONLY_VERBS = frozenset(
+    {
+        "display",
+        "ping",
+        "tracert",
+        "more",
+        "dir",
+        "help",
+        "?",
+    }
+)
+
+
+def command_class(command: str) -> str:
+    """Classify one console line as read-only diagnostics or a state change.
+
+    Only the verbs below are known to leave configuration and persistent device
+    state untouched.  Everything else (``system-view``, ``save``, ``reboot``,
+    ``configuration replace`` and any feature command) is treated as a write and
+    is refused unless the channel was resolved through the staged target.
+    """
+
+    stripped = str(command).strip()
+    if not stripped:
+        return "write"
+    verb = stripped.split(None, 1)[0].casefold()
+    if verb in _READ_ONLY_VERBS:
+        return "read_only"
+    return "write"
+
+
+def _bound_endpoint(target, supplied: str) -> str:
+    """Resolve a caller address to the canonical endpoint recorded in the target."""
+
+    canonical = str(target.get("endpoint") or target.get("pipe") or "")
+    pipe = str(target.get("pipe") or "")
+    accepted = {value.casefold() for value in (canonical, pipe) if value}
+    if str(supplied).casefold() not in accepted:
+        raise ConsoleError(
+            "Console address does not belong to the resolved live target",
+            code="target_identity_conflict",
+            detail={
+                "stage": "target_resolution",
+                "field": "endpoint",
+                "observed": str(supplied),
+                "expected": canonical,
+                "command_outcome": "not_sent",
+            },
+        )
+    return canonical or supplied
+
+
 class _PolledSession:
     """Non-blocking, polled console byte stream shared by both transports.
 
@@ -752,6 +804,8 @@ class HclConsole:
         *,
         expect: str | None = None,
         topology_hint: str | None = None,
+        target: dict[str, Any] | None = None,
+        guard: Any | None = None,
     ) -> dict[str, Any]:
         """Send one command and return only the output that followed it.
 
@@ -767,6 +821,12 @@ class HclConsole:
             "endpoint": pipe_name,
             "command": command,
             "target_project": None,
+            "live_target": None,
+            "target_source": "unbound_endpoint",
+            "target_verified": False,
+            "exclusive_consumer_verified": False,
+            "external_client_count": None,
+            "command_outcome": "not_sent",
             "evidence": [],
             # A console read proves the channel, never the guest's state.
             "runtime_verified": False,
@@ -791,6 +851,54 @@ class HclConsole:
             result["errors"] = [{"code": "invalid_request", "message": str(exc)}]
             return result
 
+        bound = command_class(command) != "read_only"
+        effective = pipe_name
+        if target is not None:
+            try:
+                effective = _bound_endpoint(target, pipe_name)
+                location = describe(effective)
+            except ConsoleError as exc:
+                result["status"] = "rejected"
+                result["errors"] = [exc.as_error(code="target_identity_conflict")]
+                result["command_outcome"] = "not_sent"
+                return result
+            result["target_project"] = target.get("project_path")
+            result["target_source"] = str(target.get("source") or "staged_project_binding")
+            from mcp_hcl.live_target import target_summary
+
+            result["live_target"] = target_summary(target)
+        elif bound:
+            result["status"] = "rejected"
+            result["errors"] = [
+                {
+                    "code": "console_target_unbound",
+                    "message": "A bare console endpoint may only send read-only diagnostics. "
+                    "Resolve the staged project/device binding before sending a state-changing command.",
+                }
+            ]
+            result["command_outcome"] = "not_sent"
+            return result
+        if (target is None) != (guard is None):
+            result["status"] = "rejected"
+            result["errors"] = [
+                {
+                    "code": "console_target_unverified",
+                    "message": "A LiveTarget and its target guard must be supplied together",
+                }
+            ]
+            result["command_outcome"] = "not_sent"
+            return result
+        if target is not None and guard is not None and self.lease_root is None:
+            result["status"] = "rejected"
+            result["errors"] = [
+                {
+                    "code": "bound_console_requires_lease",
+                    "message": "A target-bound console requires the cooperative lease root",
+                }
+            ]
+            result["command_outcome"] = "not_sent"
+            return result
+
         started = time.monotonic()
         session: ConsoleSession | None = None
         channel = None
@@ -802,13 +910,20 @@ class HclConsole:
                 from mcp_hcl.cli_session import PersistentConsole
 
                 with PersistentConsole(
-                    pipe_name,
+                    effective,
                     self.lease_root,
                     timeout=self.read_timeout,
                     max_bytes=MAX_OUTPUT_BYTES,
                     open_timeout=self.open_timeout,
                     native_lease_root=self.native_lease_root,
                 ) as channel:
+                    if guard is not None:
+                        channel.guard = guard
+                        channel.target_identity = target
+                        connected = getattr(guard, "connected", None)
+                        if connected is not None:
+                            connected(channel)
+                            target = guard.target
                     reply = channel.exchange(command)
                     sent = True
                     raw = base64.b64decode(reply["raw_output_b64"])
@@ -824,7 +939,7 @@ class HclConsole:
                 sent = True
                 raw = session.read_until_idle(idle_gap=self.idle_gap, timeout=self.read_timeout)
             else:
-                descriptor = open_console_pipe(pipe_name, timeout=self.open_timeout)
+                descriptor = open_console_pipe(effective, timeout=self.open_timeout)
                 session = ConsoleSession(descriptor)
                 time.sleep(min(self.settle_seconds, self.idle_gap))
                 stale = session.drain()
@@ -879,7 +994,7 @@ class HclConsole:
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "evidence": [
                     {
-                        "source": pipe_name,
+                        "source": effective,
                         "layer": f"console_{location['transport']}",
                         "request_sha256": hashlib.sha256(
                             command.encode("ascii", "replace")
@@ -889,6 +1004,38 @@ class HclConsole:
                 ],
             }
         )
+        if target is not None:
+            from mcp_hcl.live_target import target_summary
+
+            result.update(
+                {
+                    "live_target": target_summary(target),
+                    "target_verified": bool(
+                        guard is not None and not getattr(channel, "failed", True)
+                    ),
+                    "exclusive_consumer_verified": False,
+                    "external_client_count": getattr(channel, "external_client_count", None),
+                    "topology": target.get("topology"),
+                    "topology_source": "binding",
+                    "device": target.get("device_id"),
+                    "verified_scope": "bound_target_console_readback_only",
+                }
+            )
+            result["evidence"][0]["project_fingerprint"] = target.get("project_fingerprint")
+            result["evidence"][0]["vm_uuid"] = target.get("vm_uuid")
+            result["evidence"][0]["listener_pid"] = target.get("listener_pid")
+            result["evidence"][0]["target_verified"] = result["target_verified"]
+        else:
+            result["target_source"] = "endpoint_only_read_only_diagnostic"
+            result["deprecation"] = {
+                "code": "unbound_endpoint_deprecated",
+                "message": (
+                    "A bare endpoint is accepted only for read-only diagnostics and "
+                    "cannot authorize writes. Supply project_path plus a staged device "
+                    "so the target can be resolved and re-verified."
+                ),
+                "removal": "Unbound endpoints will be rejected after the deprecation window.",
+            }
         if session is not None and raw and session.read_termination == "timeout":
             result["status"] = "unverified"
             result["errors"] = [

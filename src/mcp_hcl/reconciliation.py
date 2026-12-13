@@ -21,6 +21,7 @@ from mcp_hcl.contracts import validation_errors
 from mcp_hcl.deployment import Deployment
 from mcp_hcl.gui_relay import rejected
 from mcp_hcl.inspection import reply_body
+from mcp_hcl.live_target import TargetResolver, make_guard
 from mcp_hcl.readback import INTERFACE, ReadbackError, interface_states
 from mcp_hcl.runtime_binding import RuntimeBinding, unlinked
 from mcp_hcl.topology import TopologyPlan, validate_plan
@@ -391,12 +392,15 @@ class Reconciliation:
             destination.mkdir(parents=True, exist_ok=False)
             directory = destination
             result["receipt_directory"] = str(directory)
+            resolver = TargetResolver(
+                self.store, runtime=runtime, native=self.native_dependencies
+            )
             targets = {}
             # All staged identities are checked before the first CLI command.
             for identifier, binding in bindings.items():
                 try:
                     budget.remaining()
-                    target = runtime.resolve(document, binding, topology)
+                    target = resolver.bind(document, binding, topology)
                     budget.remaining()
                     if target.get("project_sha256") != before[str(document.net_path)]:
                         raise ReadbackError(
@@ -410,21 +414,25 @@ class Reconciliation:
                     continue
                 try:
                     remaining = budget.remaining()
-                    # HCL republishes the device pipe as a telnet console; the pipe
-                    # itself is held read-exclusively by SimwareClient.
-                    pipe = resolve_endpoint(topology, binding["device_id"])
                     active = (
-                        self.session_factory(pipe)
+                        self.session_factory(targets[identifier]["endpoint"])
                         if self.session_factory
                         else PersistentConsole(
-                            pipe,
+                            targets[identifier]["endpoint"],
                             self.store.output_root / ".console-leases",
                             timeout=min(12, remaining),
                             open_timeout=min(2, remaining),
                         )
                     )
                     histories.append((identifier, active))
-                    identity = runtime.verify_pipe(active, targets[identifier])
+                    guard = make_guard(
+                        resolver, targets[identifier], native=self.native_dependencies
+                    )
+                    guard.connected(active)
+                    active.guard = guard
+                    active.target_identity = guard.target
+                    targets[identifier] = guard.target
+                    identity = targets[identifier]
                     active.timeout = min(12, budget.remaining())
                     reply = active.exchange(QUERY)
                     budget.remaining()
@@ -498,7 +506,9 @@ class Reconciliation:
                     identifier = row["device"]
                     try:
                         budget.remaining()
-                        target = runtime.resolve(document, bindings[identifier], topology)
+                        target = resolver.bind(
+                            document, bindings[identifier], topology
+                        )
                         if (
                             target.get("vm_uuid") != targets[identifier].get("vm_uuid")
                             or target.get("project_sha256") != before[str(document.net_path)]
@@ -506,20 +516,25 @@ class Reconciliation:
                             raise ReadbackError(
                                 "Identity changed before the routing-domain observation"
                             )
-                        pipe = resolve_endpoint(topology, bindings[identifier]["device_id"])
                         remaining = budget.remaining()
                         active = (
-                            self.session_factory(pipe)
+                            self.session_factory(target["endpoint"])
                             if self.session_factory
                             else PersistentConsole(
-                                pipe,
+                                target["endpoint"],
                                 self.store.output_root / ".console-leases",
                                 timeout=min(12, remaining),
                                 open_timeout=min(2, remaining),
                             )
                         )
                         histories.append((identifier + "-routing", active))
-                        row["routing_domain_identity"] = runtime.verify_pipe(active, target)
+                        guard = make_guard(
+                            resolver, target, native=self.native_dependencies
+                        )
+                        guard.connected(active)
+                        active.guard = guard
+                        active.target_identity = guard.target
+                        row["routing_domain_identity"] = guard.target
                         command = "display ip interface brief"
                         active.timeout = min(12, budget.remaining())
                         row["queries"].append(command)

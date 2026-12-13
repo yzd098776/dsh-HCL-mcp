@@ -19,11 +19,12 @@ from mcp_hcl.acl_semantics import (
 )
 from mcp_hcl.acl_values import acl_header
 from mcp_hcl.cli_session import PersistentConsole
-from mcp_hcl.console import ConsoleError, resolve_endpoint
+from mcp_hcl.console import ConsoleError
 from mcp_hcl.contracts import validation_errors
 from mcp_hcl.deployment import Deployment, config_text, verification_commands
 from mcp_hcl.generation import render_acl, render_vlan
 from mcp_hcl.gui_relay import rejected
+from mcp_hcl.live_target import TargetResolver, make_guard, target_summary
 from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.services import Acl, Vlan
 from mcp_hcl.topology import validate_plan
@@ -176,23 +177,37 @@ class Policy:
         )
         self.deployment = Deployment(store, catalog=catalog)
         self.deployment.native_mode = self.native_dependencies
+        self.resolver = TargetResolver(
+            store, runtime=self.runtime, native=self.native_dependencies
+        )
 
     def open(self, document, binding, topology, expected_uuid=None):
-        target = self.runtime.resolve(document, binding, topology)
-        if expected_uuid is not None and target["vm_uuid"] != expected_uuid:
-            raise ConsoleError(
-                "Recovery target VM identity changed", code="recovery_target_changed"
-            )
+        # Callers and tests may replace ``runtime``/``native_dependencies`` after
+        # construction; the shared resolver must observe the same values.
+        self.resolver.runtime = self.runtime
+        self.resolver.native = self.native_dependencies
+        target = self.resolver.bind(
+            document,
+            binding,
+            topology,
+            expected_uuid=expected_uuid,
+            verify_listener=True,
+        )
         # The device pipe is read-exclusively by HCL's SimwareClient, which
-        # republishes it as the telnet console HCL's own GUI uses.
-        channel = self.session_factory(resolve_endpoint(topology, binding["device_id"]))
+        # republishes it as the telnet console HCL's own GUI uses.  The staged
+        # target, not a caller address, decides which endpoint is contacted.
+        channel = self.session_factory(target["endpoint"])
+        guard = make_guard(
+            self.resolver, target, native=self.native_dependencies
+        )
         try:
-            identity = self.runtime.verify_pipe(channel, target)
+            identity = guard.connected(channel)
         except Exception:
             channel.close()
             raise
-        channel.target_identity = identity
-        return channel, identity
+        channel.target_identity = guard.target
+        channel.guard = guard
+        return channel, guard.target
 
     def apply(self, feature, project_path, topology, device, parameters, dry_run=False):
         if not dry_run and not self.writes_enabled:
@@ -298,6 +313,7 @@ class Policy:
         try:
             channel, identity = self.open(document, binding, topology)
             result["target_identity"] = identity
+            result["live_target"] = target_summary(identity)
 
             def saved(record):
                 nonlocal backup, dirty

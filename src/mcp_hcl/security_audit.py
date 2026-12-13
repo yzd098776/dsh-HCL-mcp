@@ -15,6 +15,7 @@ from mcp_hcl.console import ConsoleError, resolve_endpoint
 from mcp_hcl.deployment import Deployment
 from mcp_hcl.gui_relay import rejected
 from mcp_hcl.inspection import reply_body
+from mcp_hcl.live_target import TargetResolver, make_guard
 from mcp_hcl.readback import ReadbackError
 from mcp_hcl.reconciliation import Deadline
 from mcp_hcl.runtime_binding import RuntimeBinding, unlinked
@@ -383,10 +384,13 @@ class SecurityAudit:
             # Stage hashes are checked privately: an engineering file might
             # itself contain embedded credentials in a vendor-specific field.
             before = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
+            resolver = TargetResolver(
+                self.store, runtime=runtime, native=self.native_dependencies
+            )
             targets = {}
             for identifier, binding in selected:
                 budget.remaining()
-                target = runtime.resolve(document, binding, topology)
+                target = resolver.bind(document, binding, topology)
                 if target.get("project_sha256") != before[str(document.net_path)]:
                     raise ReadbackError("Staged project changed during preflight")
                 targets[identifier] = target
@@ -405,20 +409,24 @@ class SecurityAudit:
                 safe_history.append(safe_event)
                 try:
                     remaining = budget.remaining()
-                    # HCL republishes the device pipe as a telnet console; the pipe
-                    # itself is held read-exclusively by SimwareClient.
-                    pipe = resolve_endpoint(topology, binding["device_id"])
                     channel = (
-                        self.session_factory(pipe)
+                        self.session_factory(targets[identifier]["endpoint"])
                         if self.session_factory
                         else PersistentConsole(
-                            pipe,
+                            targets[identifier]["endpoint"],
                             self.store.output_root / ".console-leases",
                             timeout=min(12, remaining),
                             open_timeout=min(2, remaining),
                         )
                     )
-                    identity = runtime.verify_pipe(channel, targets[identifier])
+                    guard = make_guard(
+                        resolver, targets[identifier], native=self.native_dependencies
+                    )
+                    guard.connected(channel)
+                    channel.guard = guard
+                    channel.target_identity = guard.target
+                    targets[identifier] = guard.target
+                    identity = targets[identifier]
                     channel.timeout = min(12, budget.remaining())
                     reply = channel.exchange(QUERY)
                     budget.remaining()

@@ -22,6 +22,8 @@ from mcp_hcl.contracts import StrictFastMCP
 from mcp_hcl.deployment import Deployment, register_deployment_tools
 from mcp_hcl.gui_relay import HclGuiRelay, register_gui_tools
 from mcp_hcl.inspection import Inspection, register_inspection_tools
+from mcp_hcl.live_target import TargetResolver, make_guard
+from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.offline_tools import register_offline
 from mcp_hcl.parity import REGISTERED_RESOURCES, REGISTERED_TOOLS, parity_report
 from mcp_hcl.policy import Policy, register_policy_tools
@@ -360,8 +362,10 @@ def create_server(
     # NOT upstream parity: no parity row becomes "implemented" because a tool
     # exists here.  All state-changing actions need MCP_HCL_ALLOW_LIVE_WRITE=1.
 
-    def _rejected(code: str, message: str, operation: str) -> dict[str, Any]:
-        return {
+    def _rejected(
+        code: str, message: str, operation: str, command_outcome: str | None = None
+    ) -> dict[str, Any]:
+        result = {
             "status": "rejected",
             "operation": operation,
             "operation_id": uuid4().hex,
@@ -371,6 +375,9 @@ def create_server(
             "runtime_verified": False,
             "full_live_gate_passed": False,
         }
+        if command_outcome is not None:
+            result["command_outcome"] = command_outcome
+        return result
 
     @mcp.tool()
     def hcl_backend_capabilities() -> dict[str, Any]:
@@ -573,17 +580,19 @@ def create_server(
         command: str,
         pipe: str | None = None,
         topology: str | None = None,
-        device: int | None = None,
+        device: int | str | None = None,
         expect: str | None = None,
+        project_path: str | None = None,
     ) -> dict[str, Any]:
         """Send one line to a device console over HCL's telnet bridge (gated).
 
-        Supply either ``pipe`` (``\\\\.\\pipe\\<topology>-device<N>`` or
-        ``telnet://127.0.0.1:<30001..31024>``) or ``topology`` plus ``device``;
-        the default endpoint for a topology is the telnet bridge HCL publishes
-        for that device. Output that arrived before the command is drained and
-        reported as ``discarded_stale_bytes`` so stale console text cannot be
-        mistaken for this request's answer.
+        Supply ``project_path`` with a staged device to resolve the real console
+        from ``bindings.json``.  A bare ``pipe``/``telnet`` endpoint or
+        ``topology`` plus ``device`` is accepted only for read-only diagnostics;
+        write commands require a staged device target.  Output that arrived
+        before the command is drained and reported as
+        ``discarded_stale_bytes`` so stale console text cannot be mistaken for
+        this request's answer.
         """
         if pipe is not None and (topology is not None or device is not None):
             return _rejected(
@@ -593,6 +602,56 @@ def create_server(
             )
         if not console.writes_enabled:
             return _rejected("writes_disabled", "Live writes are disabled", "console_exec")
+        if project_path is not None:
+            try:
+                resolver = TargetResolver(store, runtime=RuntimeBinding(), native=True)
+                if pipe is not None:
+                    target = resolver.from_endpoint(
+                        pipe,
+                        project_path,
+                        topology=topology,
+                        device=str(device) if isinstance(device, str) else None,
+                    )
+                else:
+                    document, bindings = resolver.bindings(project_path)
+                    if device is None:
+                        if len(bindings) != 1:
+                            return _rejected(
+                                "missing_argument",
+                                "Select one staged device",
+                                "console_exec",
+                            )
+                        binding = next(iter(bindings.values()))
+                    elif isinstance(device, int):
+                        binding = resolver.find_binding(bindings, None, device)[1]
+                    else:
+                        binding = resolver.find_binding(bindings, str(device))[1]
+                    if topology is None:
+                        return _rejected(
+                            "missing_argument",
+                            "topology is required for a staged device target",
+                            "console_exec",
+                        )
+                    target = resolver.bind(document, binding, topology)
+                guard = make_guard(resolver, target, native=True)
+                return console.run(
+                    target["endpoint"],
+                    command,
+                    expect=expect,
+                    topology_hint=target["topology"],
+                    target=target,
+                    guard=guard,
+                )
+            except (ValueError, hcl_console.ConsoleError) as exc:
+                code = getattr(exc, "code", "invalid_target")
+                return _rejected(code, str(exc), "console_exec", "not_sent")
+        if hcl_console.command_class(command) != "read_only":
+            return _rejected(
+                "console_target_unbound",
+                "Write commands require a staged project and live target",
+                "console_exec",
+                "not_sent",
+            )
         if pipe is None:
             if topology is None or device is None:
                 return _rejected(
