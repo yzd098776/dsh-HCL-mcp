@@ -384,9 +384,7 @@ class SecurityAudit:
             # Stage hashes are checked privately: an engineering file might
             # itself contain embedded credentials in a vendor-specific field.
             before = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
-            resolver = TargetResolver(
-                self.store, runtime=runtime, native=self.native_dependencies
-            )
+            resolver = TargetResolver(self.store, runtime=runtime, native=self.native_dependencies)
             targets = {}
             for identifier, binding in selected:
                 budget.remaining()

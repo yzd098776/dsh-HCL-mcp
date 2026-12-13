@@ -177,9 +177,7 @@ class Policy:
         )
         self.deployment = Deployment(store, catalog=catalog)
         self.deployment.native_mode = self.native_dependencies
-        self.resolver = TargetResolver(
-            store, runtime=self.runtime, native=self.native_dependencies
-        )
+        self.resolver = TargetResolver(store, runtime=self.runtime, native=self.native_dependencies)
 
     def open(self, document, binding, topology, expected_uuid=None):
         # Callers and tests may replace ``runtime``/``native_dependencies`` after
@@ -197,9 +195,7 @@ class Policy:
         # republishes it as the telnet console HCL's own GUI uses.  The staged
         # target, not a caller address, decides which endpoint is contacted.
         channel = self.session_factory(target["endpoint"])
-        guard = make_guard(
-            self.resolver, target, native=self.native_dependencies
-        )
+        guard = make_guard(self.resolver, target, native=self.native_dependencies)
         try:
             identity = guard.connected(channel)
         except Exception:

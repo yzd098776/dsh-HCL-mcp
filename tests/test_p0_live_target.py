@@ -97,6 +97,7 @@ class BridgeRecordTests(unittest.TestCase):
     def test_missing_log_record_is_reported_as_unknown_not_exclusive(self):
         self.assertIsNone(select_bridge_record([], self.pipe))
 
+
 def staged_project(root: Path):
     root = root / "staged"
     directory = root / "lab"
@@ -149,9 +150,7 @@ class LiveTargetResolutionTests(unittest.TestCase):
 
     def test_pipe_telnet_and_staged_binding_resolve_to_the_same_target(self):
         canonical = self.target()
-        by_pipe = self.resolver.from_endpoint(
-            canonical.pipe, str(self.document.directory)
-        )
+        by_pipe = self.resolver.from_endpoint(canonical.pipe, str(self.document.directory))
         by_telnet = self.resolver.from_endpoint(
             canonical.endpoint, str(self.document.directory), topology="lab"
         )
@@ -171,16 +170,12 @@ class LiveTargetResolutionTests(unittest.TestCase):
 
     def test_topology_or_binding_mismatch_is_refused_before_send(self):
         with self.assertRaises(ConsoleError) as raised:
-            self.resolver.from_endpoint(
-                endpoint("other", 1), str(self.document.directory)
-            )
+            self.resolver.from_endpoint(endpoint("other", 1), str(self.document.directory))
         self.assertEqual(raised.exception.code, "target_topology_mismatch")
         self.assertEqual(raised.exception.detail["command_outcome"], "not_sent")
 
         with self.assertRaises(ValueError):
-            self.resolver.from_endpoint(
-                endpoint("lab", 2), str(self.document.directory)
-            )
+            self.resolver.from_endpoint(endpoint("lab", 2), str(self.document.directory))
         self.assertEqual(self.runtime.calls[0][0], "resolve")
 
     def test_changed_vm_disk_pid_or_start_time_is_not_sent(self):
@@ -259,18 +254,14 @@ class ConsoleAttributionTests(unittest.TestCase):
         )
 
     def test_unbound_write_is_refused_without_contacting_a_console(self):
-        console = HclConsole(
-            writes_enabled=True, lease_root=Path(self.temporary.name) / "leases"
-        )
+        console = HclConsole(writes_enabled=True, lease_root=Path(self.temporary.name) / "leases")
         result = console.run(endpoint("lab", 1), "system-view")
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["errors"][0]["code"], "console_target_unbound")
         self.assertEqual(result["command_outcome"], "not_sent")
 
     def test_mismatched_endpoint_is_refused_before_the_channel_opens(self):
-        console = HclConsole(
-            writes_enabled=True, lease_root=Path(self.temporary.name) / "leases"
-        )
+        console = HclConsole(writes_enabled=True, lease_root=Path(self.temporary.name) / "leases")
         result = console.run(
             endpoint("lab", 2),
             "display version",
@@ -301,9 +292,7 @@ class ConsoleAttributionTests(unittest.TestCase):
                     detail={"command_outcome": "unknown"},
                 )
 
-        console = HclConsole(
-            writes_enabled=True, lease_root=Path(self.temporary.name) / "leases"
-        )
+        console = HclConsole(writes_enabled=True, lease_root=Path(self.temporary.name) / "leases")
         with patch("mcp_hcl.cli_session.PersistentConsole", FailingChannel):
             result = console.run(
                 self.target.endpoint,
@@ -330,9 +319,7 @@ class DeploymentBoundaryTests(unittest.TestCase):
                         detail={"command_outcome": "not_sent"},
                     )
 
-            deployment = Deployment(
-                store, session_factory=lambda pipe: opened.append(pipe)
-            )
+            deployment = Deployment(store, session_factory=lambda pipe: opened.append(pipe))
             deployment.native_mode = True
             deployment.resolver = RefusingResolver()
             with self.assertRaises(ConsoleError) as raised:

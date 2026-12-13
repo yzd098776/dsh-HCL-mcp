@@ -392,9 +392,7 @@ class Reconciliation:
             destination.mkdir(parents=True, exist_ok=False)
             directory = destination
             result["receipt_directory"] = str(directory)
-            resolver = TargetResolver(
-                self.store, runtime=runtime, native=self.native_dependencies
-            )
+            resolver = TargetResolver(self.store, runtime=runtime, native=self.native_dependencies)
             targets = {}
             # All staged identities are checked before the first CLI command.
             for identifier, binding in bindings.items():
@@ -506,9 +504,7 @@ class Reconciliation:
                     identifier = row["device"]
                     try:
                         budget.remaining()
-                        target = resolver.bind(
-                            document, bindings[identifier], topology
-                        )
+                        target = resolver.bind(document, bindings[identifier], topology)
                         if (
                             target.get("vm_uuid") != targets[identifier].get("vm_uuid")
                             or target.get("project_sha256") != before[str(document.net_path)]
@@ -528,9 +524,7 @@ class Reconciliation:
                             )
                         )
                         histories.append((identifier + "-routing", active))
-                        guard = make_guard(
-                            resolver, target, native=self.native_dependencies
-                        )
+                        guard = make_guard(resolver, target, native=self.native_dependencies)
                         guard.connected(active)
                         active.guard = guard
                         active.target_identity = guard.target

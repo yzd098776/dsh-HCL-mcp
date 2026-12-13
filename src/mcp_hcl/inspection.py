@@ -61,9 +61,7 @@ class Inspection:
             lambda pipe: PersistentConsole(pipe, store.output_root / ".console-leases")
         )
         self.staged = Deployment(store)
-        self.resolver = TargetResolver(
-            store, runtime=self.runtime, native=self.native_dependencies
-        )
+        self.resolver = TargetResolver(store, runtime=self.runtime, native=self.native_dependencies)
 
     def read(self, kind, project_path, topology, device="", only_linked=False):
         if not self.writes_enabled:
@@ -118,18 +116,14 @@ class Inspection:
             # Validate every target before sending the first command. A stage
             # binding alone does not identify the currently running guest.
             targets = {
-                identifier: self.resolver.bind(
-                    document, binding, topology, verify_listener=True
-                )
+                identifier: self.resolver.bind(document, binding, topology, verify_listener=True)
                 for identifier, binding in selected
             }
             for identifier, binding in selected:
                 target = targets[identifier]
                 # The device pipe is read-exclusively by HCL's SimwareClient, which
                 # republishes it as the telnet console HCL's own GUI uses.
-                pipe = target.get("endpoint") or resolve_endpoint(
-                    topology, binding["device_id"]
-                )
+                pipe = target.get("endpoint") or resolve_endpoint(topology, binding["device_id"])
                 channel = self.session_factory(pipe)
                 channels.append((identifier, channel))
                 with channel:

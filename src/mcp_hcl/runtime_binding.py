@@ -855,9 +855,7 @@ class RuntimeBinding:
         observed["descriptor_sha256"] = digest
         try:
             root = identity_descriptor(data)
-            machines = [
-                item for item in root.iter() if item.tag.rsplit("}", 1)[-1] == "Machine"
-            ]
+            machines = [item for item in root.iter() if item.tag.rsplit("}", 1)[-1] == "Machine"]
             if len(machines) != 1:
                 fail("VM descriptor has no unique machine")
             machine = machines[0]
@@ -906,10 +904,7 @@ class RuntimeBinding:
             if staged_uuid is None:
                 fail("The staged configuration disk is not a readable VDI")
             disk_uuid = staged_uuid
-        if (
-            target.get("configuration_disk_uuid")
-            and disk_uuid != target["configuration_disk_uuid"]
-        ):
+        if target.get("configuration_disk_uuid") and disk_uuid != target["configuration_disk_uuid"]:
             fail("Configuration disk UUID changed since the target was resolved")
         observed["configuration_disk_uuid"] = disk_uuid
         if self._vbox_install is None:
@@ -936,8 +931,7 @@ class RuntimeBinding:
         ):
             fail("Registered running VM no longer matches the target descriptor")
         if not any(
-            _ATTACHED_IMAGE_FIELD.match(field)
-            and str(value).strip("{}").lower() == disk_uuid
+            _ATTACHED_IMAGE_FIELD.match(field) and str(value).strip("{}").lower() == disk_uuid
             for field, value in values.items()
         ):
             fail("Registered VM storage no longer mounts the target configuration disk")
@@ -1010,9 +1004,7 @@ class RuntimeBinding:
             "verified_scope": "running_vm_staged_config_disk_and_native_pipe_server_identity_only",
         }
 
-    def _verify_telnet_bridge(
-        self, channel, target, *, strict_records=False, connected=True
-    ):
+    def _verify_telnet_bridge(self, channel, target, *, strict_records=False, connected=True):
         """Verify HCL's telnet bridge for a device console without COM or CIM.
 
         HCL republishes each device pipe as ``telnet 30000 + device`` from

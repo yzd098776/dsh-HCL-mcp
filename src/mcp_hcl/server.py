@@ -23,13 +23,13 @@ from mcp_hcl.deployment import Deployment, register_deployment_tools
 from mcp_hcl.gui_relay import HclGuiRelay, register_gui_tools
 from mcp_hcl.inspection import Inspection, register_inspection_tools
 from mcp_hcl.live_target import TargetResolver, make_guard
-from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.offline_tools import register_offline
 from mcp_hcl.parity import REGISTERED_RESOURCES, REGISTERED_TOOLS, parity_report
 from mcp_hcl.policy import Policy, register_policy_tools
 from mcp_hcl.project import ProjectError, ProjectStore
 from mcp_hcl.project_edit import register_edit_tools
 from mcp_hcl.reconciliation import Reconciliation, register_reconciliation_tools
+from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.security_audit import SecurityAudit, register_security_audit_tool
 from mcp_hcl.topology import validate_plan
 

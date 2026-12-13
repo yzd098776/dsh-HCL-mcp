@@ -106,7 +106,9 @@ class LiveTarget(Mapping[str, Any]):
     extra: Mapping[str, Any] = field(default_factory=dict, compare=False)
 
     def as_dict(self) -> dict[str, Any]:
-        value = {item.name: getattr(self, item.name) for item in fields(self) if item.name != "extra"}
+        value = {
+            item.name: getattr(self, item.name) for item in fields(self) if item.name != "extra"
+        }
         value.update(self.extra)
         return value
 
@@ -297,13 +299,13 @@ class TargetResolver:
             evidence = "staged_binding_only"
         elif self.native:
             facts = dict(
-                self.runtime.resolve(
-                    document, binding, topology, verify_listener=verify_listener
-                )
+                self.runtime.resolve(document, binding, topology, verify_listener=verify_listener)
             )
             evidence = str(
                 facts.get("evidence_level")
-                or ("staged_and_runtime_identity" if facts.get("vm_uuid") else "staged_binding_only")
+                or (
+                    "staged_and_runtime_identity" if facts.get("vm_uuid") else "staged_binding_only"
+                )
             )
         else:
             facts = dict(self.runtime.resolve(document, binding, topology))
@@ -351,9 +353,7 @@ class TargetResolver:
                 facts.get("verified_scope") or "running_vm_descriptor_and_staged_config_disk_only"
             ),
             extra={
-                key: facts[key]
-                for key in EVIDENCE_KEYS
-                if key in facts and facts[key] is not None
+                key: facts[key] for key in EVIDENCE_KEYS if key in facts and facts[key] is not None
             },
         )
         return target
@@ -598,11 +598,7 @@ def target_summary(target: Mapping[str, Any]) -> dict[str, Any]:
     )
     summary = {key: target.get(key) for key in keys}
     summary.update(
-        {
-            key: target[key]
-            for key in EVIDENCE_KEYS
-            if key in target and target[key] is not None
-        }
+        {key: target[key] for key in EVIDENCE_KEYS if key in target and target[key] is not None}
     )
     return summary
 
