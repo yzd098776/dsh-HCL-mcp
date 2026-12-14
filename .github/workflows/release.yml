@@ -2,14 +2,45 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    # A formal release must be a bare vX.Y.Z tag. The gate job repeats the
+    # check with an anchored pattern because a workflow_dispatch on a tag ref
+    # bypasses this filter, and a malformed tag must fail loudly instead of
+    # silently skipping the release.
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  gate:
+    # Runs before build, so a tag/version mismatch fails in seconds without
+    # burning the test suite or reaching any registry.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Gate the release on a vX.Y.Z tag and one consistent version
+        id: release
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python scripts/verify_release_version.py \
+            --ref-type "$REF_TYPE" \
+            --ref-name "$REF_NAME" \
+            --github-output "$GITHUB_OUTPUT"
+
   build:
+    needs: gate
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -44,8 +75,8 @@ jobs:
           } | Set-Content checksums/SHA256SUMS.txt -Encoding ascii
           Get-Content checksums/SHA256SUMS.txt
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        if: needs.gate.outputs.publish == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             dist/*
@@ -65,21 +96,23 @@ jobs:
           retention-days: 30
 
   npm:
-    needs: build
+    needs: [gate, build]
     # Opt-in: set the repository variable NPM_PUBLISH=true and register this
     # repository as a trusted publisher for `dsh-mcp-hcl` on npmjs.com
     # (package Settings -> Trusted publishers -> GitHub Actions, workflow
     # `release.yml`). Publishing then uses OIDC, so no NPM_TOKEN secret is
     # needed. `npm stage publish` only stages the version; a maintainer
     # approves it in the npm web UI with a 2FA challenge before it goes live.
-    if: ${{ vars.NPM_PUBLISH == 'true' }}
+    # The gate output keeps a workflow_dispatch on a branch from ever
+    # publishing, even when the opt-in variable is set.
+    if: ${{ needs.gate.outputs.publish == 'true' && vars.NPM_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: Stage the bundle for npm (trusted publishing)
@@ -89,20 +122,21 @@ jobs:
           npm stage publish
 
   pypi:
-    needs: build
+    needs: [gate, build]
     # Opt-in: set the repository variable PYPI_PUBLISH=true after the trusted
     # publisher (project `mcp-hcl`, environment `pypi`) is configured on PyPI.
-    if: ${{ vars.PYPI_PUBLISH == 'true' }}
+    # As with npm, only a validated vX.Y.Z tag release can reach the registry.
+    if: ${{ needs.gate.outputs.publish == 'true' && vars.PYPI_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-${{ github.ref_name }}
           path: .
       - name: Publish to PyPI (trusted publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 (v1.14.3)
         with:
           packages-dir: dist
