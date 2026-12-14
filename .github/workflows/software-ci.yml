@@ -44,3 +44,39 @@ jobs:
             dist/*.whl
           if-no-files-found: warn
           retention-days: 14
+
+  installed-artifacts:
+    # Proves the built wheel and sdist install into fresh virtual environments
+    # outside the source tree and serve the 55-tool/6-resource MCP contract.
+    # Runs on its own runner so the isolated build of the distribution never
+    # shares state with the editable development install of the suite job.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      MCP_HCL_ALLOW_LIVE_WRITE: "0"
+      PYTHONIOENCODING: utf-8
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install build tooling
+        run: python -m pip install --upgrade build
+      - name: Build sdist and wheel
+        run: python -m build --sdist --wheel
+      - name: Install the artifacts and run the MCP contract
+        run: python scripts/verify_release_artifacts.py --dist-dir dist --receipt-root work/artifact-verification --require-clean-source
+      - name: Preserve artifact verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-artifacts-${{ github.sha }}
+          path: |
+            work/artifact-verification/
+          if-no-files-found: warn
+          retention-days: 14

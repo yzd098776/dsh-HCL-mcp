@@ -42,7 +42,7 @@ jobs:
   build:
     needs: gate
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       MCP_HCL_ALLOW_LIVE_WRITE: "0"
       PYTHONIOENCODING: utf-8
@@ -64,6 +64,12 @@ jobs:
           python scripts/check_all.py --receipt-root work/release-checks
       - name: Build sdist and wheel
         run: python -m build --sdist --wheel
+      - name: Verify the built artifacts install and serve the contract
+        # Installs the exact wheel and sdist into fresh virtual environments
+        # outside the source tree and runs the real MCP stdio contract, so a
+        # package that is missing files, dependencies or entry points fails
+        # here instead of after publishing.
+        run: python scripts/verify_release_artifacts.py --dist-dir dist --receipt-root work/artifact-verification --require-clean-source
       - name: Check distribution metadata
         run: python -m twine check dist/*
       - name: Write SHA-256 checksums
@@ -92,6 +98,7 @@ jobs:
             dist/
             checksums/
             work/release-checks/
+            work/artifact-verification/
           if-no-files-found: warn
           retention-days: 30
 
