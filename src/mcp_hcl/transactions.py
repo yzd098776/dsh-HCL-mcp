@@ -26,6 +26,17 @@ def command_digest(command: str) -> str:
     return hashlib.sha256(command.encode("utf-8")).hexdigest()
 
 
+def _valid_command_digest(value, command) -> bool:
+    """A new-format digest must be 64 lowercase hex characters of this command."""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+        and isinstance(command, str)
+        and value == command_digest(command)
+    )
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -201,11 +212,13 @@ def command_pairing_problems(events: list[dict]) -> tuple[list[str], bool]:
             problems.append(f"command event {index} has no valid device")
         if not isinstance(command, str) or not command:
             problems.append(f"command event {index} has no valid command")
-        if "command_sha256" in event and not isinstance(event["command_sha256"], str):
+        if "command_sha256" in event and not _valid_command_digest(
+            event["command_sha256"], command
+        ):
             problems.append(f"command event {index} has an invalid digest")
         if stage == "command_outcome":
             status = event.get("status")
-            if status not in _COMMAND_OUTCOMES:
+            if not isinstance(status, str) or status not in _COMMAND_OUTCOMES:
                 problems.append(f"command outcome {index} has an unrecognized status")
                 ambiguous = True
             elif status == "unknown":
@@ -217,6 +230,9 @@ def command_pairing_problems(events: list[dict]) -> tuple[list[str], bool]:
     if identified:
         starts: dict[str, dict] = {}
         closed: set[str] = set()
+        for event in command_events:
+            if not _valid_command_digest(event.get("command_sha256"), event.get("command")):
+                problems.append("command event has no valid digest")
         for event in command_events:
             if event["stage"] == "command_started":
                 event_id = event["event_id"]
@@ -323,12 +339,19 @@ def inspect_recovery_plan(output_root: Path, operation: str | None = None):
         and isinstance(result, dict)
         and not persistence_failures
     )
-    devices = journal.get("devices")
-    devices = (
-        [device for device in devices if isinstance(device, str) and device]
-        if isinstance(devices, list)
-        else []
-    )
+    recorded_devices = journal.get("devices")
+    devices: list[str] = []
+    if isinstance(recorded_devices, list):
+        for device in recorded_devices:
+            if not isinstance(device, str) or not device:
+                problems.append("journal device identity is invalid")
+                continue
+            if device in devices:
+                problems.append("journal device identity is duplicated: " + device)
+                continue
+            devices.append(device)
+    elif recorded_devices is not None:
+        problems.append("journal device identities are invalid")
     if completed_event is not None:
         try:
             durable_result = unique_json(directory / "result.json")

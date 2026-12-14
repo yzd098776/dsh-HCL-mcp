@@ -569,6 +569,26 @@ class Deployment040Tests(unittest.TestCase):
                         }
                     ]
                 },
+                {
+                    "events": [
+                        {
+                            "stage": "command_outcome",
+                            "status": [],
+                            "device": "r1",
+                            "command": "x",
+                        }
+                    ]
+                },
+                {
+                    "events": [
+                        {
+                            "stage": "command_outcome",
+                            "status": {},
+                            "device": "r1",
+                            "command": "x",
+                        }
+                    ]
+                },
             )
             for index, metadata in enumerate(cases):
                 with self.subTest(index=index):
@@ -586,6 +606,54 @@ class Deployment040Tests(unittest.TestCase):
                     self.assertFalse(report["recorded_persistence_verified"])
                     self.assertFalse(report["configuration_verified"])
                     self.assertFalse(report["persistence_verified"])
+
+    def test_recovery_inspection_rejects_identified_commands_without_matching_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for case, mutate in {
+                "missing": lambda event: event.pop("command_sha256", None),
+                "arbitrary": lambda event: event.__setitem__("command_sha256", "0" * 64),
+                "invalid": lambda event: event.__setitem__("command_sha256", "zz" * 32),
+            }.items():
+                with self.subTest(case=case):
+                    operation = {"missing": "d" * 32, "arbitrary": "e" * 32, "invalid": "f" * 32}[
+                        case
+                    ]
+                    directory = self.completed_native_journal(root, operation)
+                    record = json.loads((directory / "journal.json").read_text(encoding="utf-8"))
+                    for event in record["events"]:
+                        if event["stage"] in {"command_started", "command_outcome"}:
+                            mutate(event)
+                    atomic_json(directory / "journal.json", record)
+                    report = inspect_recovery_plan(root, operation)
+                    self.assertEqual(report["status"], "unknown")
+                    self.assertFalse(report["recorded_native_verified"])
+                    self.assertFalse(report["configuration_verified"])
+                    self.assertTrue(report["problems"])
+
+    def test_recovery_inspection_rejects_invalid_or_duplicate_device_identities(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for case, devices in {
+                "non_string": ["r1", {"r2": True}],
+                "duplicate": ["r1", "r1"],
+                "not_a_list": {"r1": True},
+            }.items():
+                with self.subTest(case=case):
+                    operation = {
+                        "non_string": "1" * 32,
+                        "duplicate": "2" * 32,
+                        "not_a_list": "3" * 32,
+                    }[case]
+                    directory = self.completed_native_journal(root, operation)
+                    record = json.loads((directory / "journal.json").read_text(encoding="utf-8"))
+                    record["devices"] = devices
+                    atomic_json(directory / "journal.json", record)
+                    report = inspect_recovery_plan(root, operation)
+                    self.assertEqual(report["status"], "unknown")
+                    self.assertFalse(report["recorded_native_verified"])
+                    self.assertFalse(report["configuration_verified"])
+                    self.assertTrue(report["problems"])
 
     def test_command_intent_write_failure_fails_closed_before_send(self):
         with tempfile.TemporaryDirectory() as temporary:
