@@ -152,7 +152,7 @@ class Deployment040Tests(unittest.TestCase):
         engine.open_channel = open_native
         return engine
 
-    def completed_native_journal(self, root, operation):
+    def completed_native_journal(self, root, operation, *, configuration=True, persistence=True):
         directory = root / ".deployment-receipts" / operation
         directory.mkdir(parents=True)
         journal = OperationJournal(
@@ -167,10 +167,16 @@ class Deployment040Tests(unittest.TestCase):
         result = {
             "status": "verified",
             "operation_id": operation,
-            "configuration_verified": True,
-            "persistence_verified": True,
+            "configuration_verified": configuration,
+            "persistence_verified": persistence,
         }
-        journal.record("completed", status="verified", native=True, configuration_verified=True)
+        journal.record(
+            "completed",
+            status="verified",
+            native=True,
+            configuration_verified=configuration,
+            persistence_verified=persistence,
+        )
         journal.record_data["status"] = "completed"
         journal.record_data["result"] = result
         atomic_json(directory / "result.json", result)
@@ -456,6 +462,9 @@ class Deployment040Tests(unittest.TestCase):
             self.assertEqual(report["recorded_status"], "verified")
             self.assertEqual(report["status"], "unknown")
             self.assertFalse(report["native_verified"])
+            self.assertFalse(report["recorded_native_verified"])
+            self.assertFalse(report["recorded_configuration_verified"])
+            self.assertFalse(report["recorded_persistence_verified"])
             self.assertFalse(report["configuration_verified"])
             self.assertTrue(report["problems"])
 
@@ -469,6 +478,9 @@ class Deployment040Tests(unittest.TestCase):
         self.assertEqual(report["recorded_status"], "output_received")
         self.assertEqual(report["evidence_level"], "recorded_receipt_only")
         self.assertFalse(report["native_verified"])
+        self.assertFalse(report["recorded_native_verified"])
+        self.assertFalse(report["recorded_configuration_verified"])
+        self.assertFalse(report["recorded_persistence_verified"])
         self.assertFalse(report["configuration_verified"])
         self.assertFalse(report["persistence_verified"])
         self.assertTrue(report["recovery_plan"]["requires_manual_reconciliation"])
@@ -486,7 +498,15 @@ class Deployment040Tests(unittest.TestCase):
                         "invalid_transcript": "5" * 32,
                     }[case]
                     directory = self.completed_native_journal(root, operation)
-                    self.assertEqual(inspect_recovery_plan(root, operation)["status"], "verified")
+                    intact = inspect_recovery_plan(root, operation)
+                    self.assertEqual(intact["status"], "verified")
+                    self.assertTrue(intact["recorded_native_verified"])
+                    self.assertTrue(intact["recorded_configuration_verified"])
+                    self.assertTrue(intact["recorded_persistence_verified"])
+                    self.assertFalse(intact["native_verified"])
+                    self.assertFalse(intact["configuration_verified"])
+                    self.assertFalse(intact["persistence_verified"])
+                    self.assertTrue(intact["recovery_plan"]["requires_manual_reconciliation"])
                     if case == "result":
                         atomic_json(directory / "result.json", {"tampered": True})
                     elif case == "missing_transcript":
@@ -495,6 +515,9 @@ class Deployment040Tests(unittest.TestCase):
                         atomic_json(directory / "r1-transcript.json", {"not": "a list"})
                     report = inspect_recovery_plan(root, operation)
                     self.assertEqual(report["status"], "unknown")
+                    self.assertFalse(report["recorded_native_verified"])
+                    self.assertFalse(report["recorded_configuration_verified"])
+                    self.assertFalse(report["recorded_persistence_verified"])
                     self.assertFalse(report["configuration_verified"])
                     self.assertFalse(report["persistence_verified"])
 
@@ -507,6 +530,9 @@ class Deployment040Tests(unittest.TestCase):
             atomic_json(directory / "result.json", {"status": "verified"})
             report = inspect_recovery_plan(root, operation)
             self.assertEqual(report["status"], "unverified")
+            self.assertFalse(report["recorded_native_verified"])
+            self.assertFalse(report["recorded_configuration_verified"])
+            self.assertFalse(report["recorded_persistence_verified"])
             self.assertFalse(report["configuration_verified"])
             self.assertFalse(report["recovery_plan"]["replay_commands"])
 
@@ -519,6 +545,30 @@ class Deployment040Tests(unittest.TestCase):
                 {"events": "not-a-list"},
                 {"events": [None]},
                 {"events": [{"stage": "completed"}]},
+                {"events": [{"stage": ["command_started"]}]},
+                {"events": [{"stage": {"command_started": True}}]},
+                {"events": [{"stage": "command_started", "device": ["r1"], "command": "x"}]},
+                {"events": [{"stage": "command_started", "device": "r1", "command": {"x": 1}}]},
+                {
+                    "events": [
+                        {
+                            "stage": "target_verified",
+                            "status": "verified",
+                            "device": {"r1": True},
+                            "vm_uuid": "vm-r1",
+                        }
+                    ]
+                },
+                {
+                    "events": [
+                        {
+                            "stage": "command_outcome",
+                            "status": "mystery",
+                            "device": "r1",
+                            "command": "x",
+                        }
+                    ]
+                },
             )
             for index, metadata in enumerate(cases):
                 with self.subTest(index=index):
@@ -531,6 +581,9 @@ class Deployment040Tests(unittest.TestCase):
                     )
                     report = inspect_recovery_plan(root, operation)
                     self.assertIn(report["status"], {"unknown", "unverified"})
+                    self.assertFalse(report["recorded_native_verified"])
+                    self.assertFalse(report["recorded_configuration_verified"])
+                    self.assertFalse(report["recorded_persistence_verified"])
                     self.assertFalse(report["configuration_verified"])
                     self.assertFalse(report["persistence_verified"])
 
@@ -548,6 +601,84 @@ class Deployment040Tests(unittest.TestCase):
             self.assertEqual(events[0]["status"], "pending")
             self.assertNotIn("command_outcome", [event["stage"] for event in events])
             self.assertTrue(journal.record_data["write_errors"])
+
+    def test_recovery_inspection_reports_explicit_false_outcomes_without_promotion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for index, (configuration, persistence) in enumerate(
+                ((True, False), (False, True), (False, False))
+            ):
+                with self.subTest(configuration=configuration, persistence=persistence):
+                    operation = f"{index + 16:032x}"
+                    self.completed_native_journal(
+                        root,
+                        operation,
+                        configuration=configuration,
+                        persistence=persistence,
+                    )
+                    report = inspect_recovery_plan(root, operation)
+                    self.assertEqual(report["status"], "verified")
+                    self.assertTrue(report["recorded_native_verified"])
+                    self.assertEqual(report["recorded_configuration_verified"], configuration)
+                    self.assertEqual(report["recorded_persistence_verified"], persistence)
+                    self.assertFalse(report["native_verified"])
+                    self.assertFalse(report["configuration_verified"])
+                    self.assertFalse(report["persistence_verified"])
+                    self.assertTrue(report["recovery_plan"]["requires_manual_reconciliation"])
+
+    def test_recovery_inspection_rejects_identity_mismatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for case, operation in (
+                ("journal", "9" * 32),
+                ("result", "a" * 32),
+            ):
+                with self.subTest(case=case):
+                    directory = self.completed_native_journal(root, operation)
+                    record = json.loads((directory / "journal.json").read_text(encoding="utf-8"))
+                    if case == "journal":
+                        record["operation_id"] = "d" * 32
+                    else:
+                        record["result"]["operation_id"] = "e" * 32
+                        atomic_json(directory / "result.json", record["result"])
+                    atomic_json(directory / "journal.json", record)
+                    report = inspect_recovery_plan(root, operation)
+                    self.assertEqual(report["status"], "unknown")
+                    self.assertFalse(report["recorded_native_verified"])
+                    self.assertFalse(report["recorded_configuration_verified"])
+                    self.assertFalse(report["recorded_persistence_verified"])
+                    self.assertFalse(report["configuration_verified"])
+                    self.assertTrue(report["problems"])
+
+    def test_recovery_inspection_rejects_target_identity_conflict(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            operation = "b" * 32
+            directory = self.completed_native_journal(root, operation)
+            record = json.loads((directory / "journal.json").read_text(encoding="utf-8"))
+            record["targets"]["r1"]["vm_uuid"] = "vm-other"
+            atomic_json(directory / "journal.json", record)
+            report = inspect_recovery_plan(root, operation)
+            self.assertEqual(report["status"], "unknown")
+            self.assertFalse(report["recorded_native_verified"])
+            self.assertFalse(report["configuration_verified"])
+            self.assertTrue(report["problems"])
+
+    def test_recovery_inspection_does_not_accept_unrecognized_outcome_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            operation = "c" * 32
+            directory = self.completed_native_journal(root, operation)
+            record = json.loads((directory / "journal.json").read_text(encoding="utf-8"))
+            for event in record["events"]:
+                if event["stage"] == "command_outcome":
+                    event["status"] = "mystery"
+            atomic_json(directory / "journal.json", record)
+            report = inspect_recovery_plan(root, operation)
+            self.assertEqual(report["status"], "unknown")
+            self.assertFalse(report["recorded_native_verified"])
+            self.assertFalse(report["configuration_verified"])
+            self.assertTrue(report["problems"])
 
     def test_native_run_persists_target_identity_and_backup_references(self):
         channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
@@ -578,8 +709,15 @@ class Deployment040Tests(unittest.TestCase):
             Path(result["receipt_directory"]).parent.parent, result["operation_id"]
         )
         self.assertEqual(report["status"], "verified")
-        self.assertTrue(report["native_verified"])
-        self.assertEqual(report["evidence_level"], "native_verified_receipt")
+        self.assertTrue(report["recorded_native_verified"])
+        self.assertTrue(report["recorded_configuration_verified"])
+        self.assertTrue(report["recorded_persistence_verified"])
+        self.assertFalse(report["native_verified"])
+        self.assertFalse(report["configuration_verified"])
+        self.assertFalse(report["persistence_verified"])
+        self.assertFalse(report["current_state_rechecked"])
+        self.assertEqual(report["evidence_level"], "native_receipt_recorded")
+        self.assertTrue(report["recovery_plan"]["requires_manual_reconciliation"])
         self.assertFalse(report["problems"])
 
     def test_restore_keeps_same_vm_uuid_binding_and_never_replays_commands(self):

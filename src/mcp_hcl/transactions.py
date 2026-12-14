@@ -17,6 +17,7 @@ from mcp_hcl.console import ConsoleError
 from mcp_hcl.runtime_binding import unlinked
 
 _COMMAND_STAGES = frozenset({"command_started", "command_outcome"})
+_COMMAND_OUTCOMES = frozenset({"accepted", "rejected", "unknown", "not_sent"})
 _RECEIPT_FAILURE_STAGES = frozenset({"result_write_failed", "transcript_write_failed"})
 
 
@@ -106,7 +107,10 @@ def incomplete_operation(operation, directory):
         "receipt_directory": str(directory),
         "recorded_status": None,
         "evidence_level": "incomplete_record",
+        "recorded_native_verified": False,
         "native_verified": False,
+        "recorded_configuration_verified": False,
+        "recorded_persistence_verified": False,
         "problems": [message],
         "recovery_plan": {
             "action": "inspect_only",
@@ -174,45 +178,65 @@ class OperationJournal:
 def command_pairing_problems(events: list[dict]) -> tuple[list[str], bool]:
     """Pair each command intent with its own outcome, never with an older one.
 
-    New journals link the outcome to its intent by event identifier. Legacy
-    journals get a conservative LIFO fallback per device/command pair: an older
-    outcome can never close a newer, still-open intent.
+    Malformed event fields are reported instead of being coerced or hashed: an
+    unhashable stage/device/command or an unrecognized outcome status keeps the
+    receipt conservative. New journals link the outcome to its intent by event
+    identifier. Legacy journals get a conservative LIFO fallback per
+    device/command pair: an older outcome never closes a newer, still-open
+    intent.
     """
     problems: list[str] = []
-    ambiguous = any(
-        event.get("stage") == "command_outcome" and event.get("status") == "unknown"
-        for event in events
-    )
-    command_events = [event for event in events if event.get("stage") in _COMMAND_STAGES]
+    ambiguous = False
+    command_events: list[dict] = []
+    for index, event in enumerate(events):
+        stage = event.get("stage")
+        if not isinstance(stage, str):
+            problems.append(f"journal event {index} has no valid stage")
+            continue
+        if stage not in _COMMAND_STAGES:
+            continue
+        device = event.get("device")
+        command = event.get("command")
+        if not isinstance(device, str) or not device:
+            problems.append(f"command event {index} has no valid device")
+        if not isinstance(command, str) or not command:
+            problems.append(f"command event {index} has no valid command")
+        if "command_sha256" in event and not isinstance(event["command_sha256"], str):
+            problems.append(f"command event {index} has an invalid digest")
+        if stage == "command_outcome":
+            status = event.get("status")
+            if status not in _COMMAND_OUTCOMES:
+                problems.append(f"command outcome {index} has an unrecognized status")
+                ambiguous = True
+            elif status == "unknown":
+                ambiguous = True
+        command_events.append(event)
     identified = bool(command_events) and all(
         isinstance(event.get("event_id"), str) for event in command_events
     )
     if identified:
         starts: dict[str, dict] = {}
         closed: set[str] = set()
-        for event in events:
-            stage = event.get("stage")
-            if stage == "command_started":
-                event_id = event.get("event_id")
-                if not isinstance(event_id, str) or event_id in starts:
+        for event in command_events:
+            if event["stage"] == "command_started":
+                event_id = event["event_id"]
+                if event_id in starts:
                     problems.append("command intent has no unique identifier")
                     continue
-                if not isinstance(event.get("command_sha256"), str):
-                    problems.append("command intent has no digest")
                 starts[event_id] = event
-            elif stage == "command_outcome":
-                start_id = event.get("started_event_id")
-                start = starts.get(start_id) if isinstance(start_id, str) else None
-                if start is None:
-                    problems.append("command outcome has no matching intent")
-                    continue
-                if start_id in closed:
-                    problems.append("command intent has more than one outcome")
-                closed.add(start_id)
-                if event.get("device") != start.get("device") or event.get(
-                    "command_sha256"
-                ) != start.get("command_sha256"):
-                    problems.append("command outcome differs from its intent")
+                continue
+            start_id = event.get("started_event_id")
+            start = starts.get(start_id) if isinstance(start_id, str) else None
+            if start is None:
+                problems.append("command outcome has no matching intent")
+                continue
+            if start_id in closed:
+                problems.append("command intent has more than one outcome")
+            closed.add(start_id)
+            if event.get("device") != start.get("device") or event.get(
+                "command_sha256"
+            ) != start.get("command_sha256"):
+                problems.append("command outcome differs from its intent")
         for event_id, event in starts.items():
             if event_id not in closed:
                 problems.append(
@@ -223,13 +247,15 @@ def command_pairing_problems(events: list[dict]) -> tuple[list[str], bool]:
 
     if any(event.get("event_id") for event in command_events):
         problems.append("journal mixes identified and unidentified command events")
-    pending: dict[tuple, list[dict]] = {}
-    for event in events:
-        stage = event.get("stage")
-        if stage not in _COMMAND_STAGES:
+    pending: dict[tuple[str, str], list[dict]] = {}
+    for event in command_events:
+        device = event.get("device")
+        command = event.get("command")
+        # The key must stay hashable; malformed fields were already reported.
+        if not isinstance(device, str) or not isinstance(command, str):
             continue
-        key = (event.get("device"), event.get("command"))
-        if stage == "command_started":
+        key = (device, command)
+        if event["stage"] == "command_started":
             pending.setdefault(key, []).append(event)
             continue
         queue = pending.get(key)
@@ -270,6 +296,9 @@ def inspect_recovery_plan(output_root: Path, operation: str | None = None):
     if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
         return incomplete_operation(operation, directory)
     problems, ambiguous = command_pairing_problems(events)
+    journal_operation = journal.get("operation_id")
+    if not isinstance(journal_operation, str) or journal_operation != operation:
+        problems.append("journal identity is missing or differs from the inspected operation")
     completed_events = [event for event in events if event.get("stage") == "completed"]
     completed_event = completed_events[0] if len(completed_events) == 1 else None
     if len(completed_events) > 1:
@@ -281,6 +310,10 @@ def inspect_recovery_plan(output_root: Path, operation: str | None = None):
     if persistence_failures:
         problems.append("a journal, result or transcript write failed")
     result = journal.get("result")
+    if completed_event is not None and isinstance(result, dict):
+        result_operation = result.get("operation_id")
+        if not isinstance(result_operation, str) or result_operation != operation:
+            problems.append("result identity is missing or differs from the inspected operation")
     # A completed event alone is insufficient: the final consolidation must
     # have made the journal self-describing and point at an atomic result.
     completed = (
@@ -315,36 +348,72 @@ def inspect_recovery_plan(output_root: Path, operation: str | None = None):
     targets = journal.get("targets")
     if not isinstance(targets, dict):
         targets = {}
-    verified_targets = {
-        event.get("device")
-        for event in events
-        if event.get("stage") == "target_verified"
-        and event.get("status") == "verified"
-        and isinstance(event.get("vm_uuid"), str)
-        and event.get("vm_uuid")
-    }
-    # Native verification needs recorded runtime identity for every device and
-    # a completed native receipt. A synthetic fixture, prior history, or a bare
-    # completed event cannot be promoted to current native verification.
-    native_verified = (
-        bool(
-            completed
-            and completed_event.get("native") is True
-            and result.get("configuration_verified") is True
-            and devices
-            and all(device in verified_targets for device in devices)
-            and all(
-                isinstance(targets.get(device), dict)
-                and isinstance(targets[device].get("vm_uuid"), str)
-                and targets[device]["vm_uuid"]
-                for device in devices
-            )
+    target_identities: dict[str, set[str]] = {}
+    for event in events:
+        if event.get("stage") != "target_verified":
+            continue
+        target_status = event.get("status")
+        target_device = event.get("device")
+        if not isinstance(target_status, str):
+            problems.append("target event has no valid status")
+            continue
+        if not isinstance(target_device, str) or not target_device:
+            problems.append("target event has no valid device")
+            continue
+        if target_status != "verified":
+            continue
+        vm_uuid = event.get("vm_uuid")
+        if not isinstance(vm_uuid, str) or not vm_uuid:
+            problems.append("verified target event has no valid vm_uuid")
+            continue
+        target_identities.setdefault(target_device, set()).add(vm_uuid)
+    for target_device, identities in target_identities.items():
+        if len(identities) > 1:
+            problems.append("target identity conflicts with another event: " + target_device)
+            continue
+        recorded_target = targets.get(target_device)
+        if recorded_target is None:
+            continue
+        if not isinstance(recorded_target, dict):
+            problems.append("journal target identity is invalid: " + target_device)
+            continue
+        recorded_uuid = recorded_target.get("vm_uuid")
+        if recorded_uuid is not None and (
+            not isinstance(recorded_uuid, str) or recorded_uuid not in identities
+        ):
+            problems.append("journal target identity differs from its event: " + target_device)
+    verified_targets = set(target_identities)
+    # Recorded native evidence needs a completed native receipt and an identity
+    # for every device. A synthetic fixture, prior history, or a bare completed
+    # event is never promoted to current native verification.
+    recorded_native = bool(
+        completed
+        and completed_event.get("native") is True
+        and devices
+        and all(device in verified_targets for device in devices)
+        and all(
+            isinstance(targets.get(device), dict)
+            and isinstance(targets[device].get("vm_uuid"), str)
+            and targets[device]["vm_uuid"]
+            for device in devices
         )
-        and not problems
-        and not ambiguous
+    )
+    receipt_intact = recorded_native and not problems and not ambiguous
+    # Configuration and persistence are independent recorded outcomes: an
+    # explicit false stays false, and a native receipt never implies current
+    # confirmation because no live state is rechecked here.
+    recorded_configuration_verified = bool(
+        receipt_intact
+        and completed_event.get("configuration_verified") is True
+        and result.get("configuration_verified") is True
+    )
+    recorded_persistence_verified = bool(
+        receipt_intact
+        and completed_event.get("persistence_verified") is True
+        and result.get("persistence_verified") is True
     )
     status = (
-        "unknown" if problems or ambiguous else ("verified" if native_verified else "unverified")
+        "unknown" if problems or ambiguous else ("verified" if receipt_intact else "unverified")
     )
     return {
         "status": status,
@@ -353,17 +422,22 @@ def inspect_recovery_plan(output_root: Path, operation: str | None = None):
         "journal": journal,
         "recorded_status": completed_event.get("status") if completed_event else None,
         "evidence_level": (
-            "native_verified_receipt" if native_verified else "recorded_receipt_only"
+            "native_receipt_recorded" if receipt_intact else "recorded_receipt_only"
         ),
-        "native_verified": native_verified,
+        # Verification now requires a current identity/state check; history only
+        # records what the earlier receipt claimed.
+        "native_verified": False,
+        "recorded_native_verified": receipt_intact,
+        "recorded_configuration_verified": recorded_configuration_verified,
+        "recorded_persistence_verified": recorded_persistence_verified,
         "problems": problems,
         "recovery_plan": {
             "action": "inspect_only",
             "replay_commands": False,
-            "requires_manual_reconciliation": not native_verified,
+            "requires_manual_reconciliation": True,
         },
         "current_state_rechecked": False,
-        "configuration_verified": native_verified,
-        "persistence_verified": native_verified,
+        "configuration_verified": False,
+        "persistence_verified": False,
         "full_live_gate_passed": False,
     }
