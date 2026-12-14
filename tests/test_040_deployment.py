@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from test_project_build import configure_fixture, explicit_map, plan_fixture
 
@@ -9,6 +10,7 @@ from mcp_hcl.console import ConsoleError
 from mcp_hcl.deployment import Deployment, verification_commands
 from mcp_hcl.project import ProjectStore
 from mcp_hcl.project_build import stage_plan
+from mcp_hcl.transactions import OperationJournal, inspect_recovery_plan
 
 BASE = "#\nsysname factory\n#\nreturn\n"
 
@@ -200,3 +202,94 @@ class Deployment040Tests(unittest.TestCase):
                 "#\ninterface GigabitEthernet0/1\n ip address 10.0.0.1 255.255.255.0\nreturn\n",
             )
         )
+
+    def test_journal_records_stages_and_atomic_receipt(self):
+        channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
+        result = self.engine(channels).run(self.project, "lab")
+        journal_path = Path(result["receipt_directory"], "journal.json")
+        journal = __import__("json").loads(journal_path.read_text(encoding="utf-8"))
+        stages = {event["stage"] for event in journal["events"]}
+        self.assertTrue(
+            {
+                "operation_created",
+                "target_verified",
+                "backup_started",
+                "backup_verified",
+                "command_started",
+                "command_outcome",
+                "readback_verified",
+                "persistence_started",
+                "persistence_verified",
+                "completed",
+            } <= stages
+        )
+        self.assertTrue(journal_path.is_file())
+
+    def test_command_send_exception_is_unknown_even_if_journal_write_fails(self):
+        class BrokenChannel:
+            def exchange(self, command, **kwargs):
+                raise ConsoleError("transport interrupted", detail={"command_outcome": "unknown"})
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = OperationJournal(Path(temporary) / "journal.json", "a" * 32)
+            original = __import__("mcp_hcl.transactions", fromlist=["atomic_json"]).atomic_json
+            calls = 0
+
+            def fail_outcome(path, data):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return original(path, data)
+                raise OSError("receipt full")
+
+            with patch("mcp_hcl.transactions.atomic_json", side_effect=fail_outcome):
+                from mcp_hcl.deployment import _JournalChannel
+
+                wrapped = _JournalChannel(BrokenChannel(), journal, "r1")
+                with self.assertRaises(ConsoleError):
+                    wrapped.exchange("interface GigabitEthernet0/0")
+            events = journal.record_data["events"]
+            self.assertEqual(events[0]["stage"], "command_started")
+            self.assertEqual(events[-1]["status"], "unknown")
+
+    def test_recovery_inspection_never_replays_and_reports_unknown(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / ".deployment-receipts" / ("b" * 32)
+            directory.mkdir(parents=True)
+            OperationJournal(directory / "journal.json", "b" * 32).record(
+                "command_outcome", status="unknown", device="r1", command="sysname x"
+            )
+            report = inspect_recovery_plan(root, "b" * 32)
+            self.assertEqual(report["status"], "unknown")
+            self.assertFalse(report["recovery_plan"]["replay_commands"])
+
+    def test_recovery_inspection_treats_pending_command_as_unknown(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / ".deployment-receipts" / ("c" * 32)
+            directory.mkdir(parents=True)
+            OperationJournal(directory / "journal.json", "c" * 32).record(
+                "command_started", status="pending", device="r1", command="sysname x"
+            )
+            report = inspect_recovery_plan(root, "c" * 32)
+            self.assertEqual(report["status"], "unknown")
+
+    def test_recovery_inspection_does_not_verify_failed_final_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for operation, failed_stage in (("d" * 32, "result_write_failed"), ("e" * 32, "transcript_write_failed")):
+                directory = root / ".deployment-receipts" / operation
+                directory.mkdir(parents=True)
+                journal = OperationJournal(directory / "journal.json", operation)
+                journal.record("completed", status="verified")
+                journal.record(failed_stage, status="unknown", error="receipt failure")
+                journal.record_data.update({"status": "completed", "result": {"status": "verified"}})
+                from mcp_hcl.transactions import atomic_json
+
+                atomic_json(directory / "journal.json", journal.record_data)
+                report = inspect_recovery_plan(root, operation)
+                self.assertIn(report["status"], {"unknown", "unverified"})

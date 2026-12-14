@@ -27,6 +27,51 @@ from mcp_hcl.live_target import (
 from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.services import Acl
 from mcp_hcl.startup import StartupConfig
+from mcp_hcl.transactions import OperationJournal, atomic_json, inspect_recovery_plan
+
+
+class _JournalChannel:
+    """Persist command intent and outcome around each console exchange."""
+
+    def __init__(self, channel, journal, device):
+        self._channel = channel
+        self._journal = journal
+        self._device = device
+
+    def __getattr__(self, name):
+        return getattr(self._channel, name)
+
+    def exchange(self, command, **kwargs):
+        self._journal.record(
+            "command_started",
+            status="pending",
+            device=self._device,
+            command=command,
+            required=True,
+        )
+        try:
+            result = self._channel.exchange(command, **kwargs)
+        except Exception as exc:
+            outcome = getattr(exc, "detail", {}).get("command_outcome", "unknown")
+            self._journal.record(
+                "command_outcome",
+                status=(
+                    outcome
+                    if outcome in {"accepted", "rejected", "unknown", "not_sent"}
+                    else "unknown"
+                ),
+                device=self._device,
+                command=command,
+            )
+            raise
+        outcome = "rejected" if getattr(result, "get", lambda *_: None)("rejected") else "accepted"
+        self._journal.record(
+            "command_outcome", status=outcome, device=self._device, command=command
+        )
+        return result
+
+    def close(self):
+        return self._channel.close()
 
 
 def config_text(reply: str) -> str:
@@ -180,6 +225,11 @@ class Deployment:
         directory.mkdir(parents=True, exist_ok=False)
         return directory
 
+    def inspect_recovery_plan(self, operation):
+        if not re.fullmatch(r"[0-9a-f]{32}", operation):
+            raise ValueError("Invalid deployment operation ID")
+        return inspect_recovery_plan(self.store.output_root, operation)
+
     def _backup(self, channel, device, directory, operation, on_saved=None):
         ensure_user_view(channel)
         channel.exchange("screen-length disable")
@@ -280,6 +330,12 @@ class Deployment:
                 )
         operation = uuid4().hex
         directory = self._directory(operation)
+        journal = OperationJournal(
+            directory / "journal.json",
+            operation,
+            metadata={"status": "in_progress", "devices": list(selected)},
+        )
+        journal.record("operation_created", status="created")
         backups = {}
         modified = []
         rollback = []
@@ -295,9 +351,18 @@ class Deployment:
             try:
                 for device in selected:
                     channel = self.open_channel(doc, bindings[device], topology)
-                    channels[device] = channel
-                    stack.callback(channel.close)
+                    wrapped = _JournalChannel(channel, journal, device)
+                    channels[device] = wrapped
+                    stack.callback(wrapped.close)
+                    journal.record(
+                        "target_verified",
+                        status="verified" if getattr(channel, "target_identity", None) else "unverified",
+                        device=device,
+                        vm_uuid=getattr(channel, "target_identity", {}).get("vm_uuid"),
+                    )
                 for device in selected:
+
+                    journal.record("backup_started", status="started", device=device)
 
                     def saved(record):
                         backups[device] = record
@@ -307,6 +372,7 @@ class Deployment:
                         channels[device], device, directory, operation, on_saved=saved
                     )
                     modified.remove(device)
+                    journal.record("backup_verified", status="verified", device=device)
                     steps.append(
                         {
                             "device": device,
@@ -347,8 +413,10 @@ class Deployment:
                     steps.append(
                         {"device": device, "stage": "configuration_readback", "status": "verified"}
                     )
+                    journal.record("readback_verified", status="verified", device=device)
                     currents[device] = current
                 for device in selected:
+                    journal.record("persistence_started", status="started", device=device)
                     persisted[device] = self.startup.persist(
                         channels[device],
                         backups[device]["startup"],
@@ -362,6 +430,7 @@ class Deployment:
                             "status": "verified",
                         }
                     )
+                    journal.record("persistence_verified", status="verified", device=device)
                 complete = True
             except (ConsoleError, OSError, ValueError) as exc:
                 error = str(exc)
@@ -369,7 +438,9 @@ class Deployment:
                     failure_detail = exc.as_error()
                 for device in reversed(modified):
                     try:
+                        journal.record("rollback_started", status="started", device=device)
                         rollback.append(self._restore(channels[device], backups[device]))
+                        journal.record("rollback_verified", status="verified", device=device)
                     except (ConsoleError, OSError, ValueError) as restore_error:
                         # Reconnect once for recovery only. Never replay the
                         # original configuration commands after a disconnect.
@@ -385,9 +456,13 @@ class Deployment:
                             archived_histories.setdefault(device, []).extend(
                                 getattr(previous_channel, "history", [])
                             )
-                            channels[device] = fresh
+                            channels[device] = _JournalChannel(fresh, journal, device)
                             stack.callback(fresh.close)
-                            rollback.append(self._restore(fresh, backups[device]))
+                            journal.record(
+                                "rollback_started", status="started", device=device, reconnect=True
+                            )
+                            rollback.append(self._restore(channels[device], backups[device]))
+                            journal.record("rollback_verified", status="verified", device=device)
                         except (ConsoleError, OSError, ValueError) as retry_error:
                             rollback.append(
                                 {
@@ -407,9 +482,15 @@ class Deployment:
                     transcript = archived_histories.get(device, []) + getattr(
                         channel, "history", []
                     )
-                    (directory / (device + "-transcript.json")).write_text(
-                        json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
+                    try:
+                        atomic_json(directory / (device + "-transcript.json"), transcript)
+                    except Exception as exc:
+                        journal.record(
+                            "transcript_write_failed",
+                            status="unknown",
+                            device=device,
+                            error=str(exc),
+                        )
         native = bool(channels) and all(self.is_native(channel) for channel in channels.values())
         recovered = (
             bool(modified)
@@ -453,9 +534,20 @@ class Deployment:
         }
         if failure_detail is not None:
             result["errors"][0]["detail"] = failure_detail
-        (directory / "result.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        journal.record("completed", status="verified" if complete else "partial")
+        journal.record_data["status"] = "completed" if complete else "partial"
+        journal.record_data["result"] = result
+        try:
+            atomic_json(directory / "result.json", result)
+        except Exception as exc:
+            result["receipt_write_error"] = str(exc)
+            journal.record("result_write_failed", status="unknown", error=str(exc))
+        try:
+            atomic_json(directory / "journal.json", journal.record_data)
+        except Exception:
+            # The journal's last durable event remains authoritative even when
+            # the final consolidation write cannot be completed.
+            pass
         return result
 
     def backup(self, project_path, topology, device):
