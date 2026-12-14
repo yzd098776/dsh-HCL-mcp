@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,10 +8,10 @@ from test_project_build import configure_fixture, explicit_map, plan_fixture
 
 from mcp_hcl.catalog import HclCatalog
 from mcp_hcl.console import ConsoleError
-from mcp_hcl.deployment import Deployment, verification_commands
+from mcp_hcl.deployment import Deployment, _JournalChannel, verification_commands
 from mcp_hcl.project import ProjectStore
 from mcp_hcl.project_build import stage_plan
-from mcp_hcl.transactions import OperationJournal, inspect_recovery_plan
+from mcp_hcl.transactions import OperationJournal, atomic_json, inspect_recovery_plan
 
 BASE = "#\nsysname factory\n#\nreturn\n"
 
@@ -89,6 +90,21 @@ class FakeComware:
         self.close()
 
 
+class RecordingChannel:
+    def __init__(self, interrupt_on=None):
+        self.interrupt_on = interrupt_on
+        self.calls = []
+
+    def exchange(self, command, **kwargs):
+        self.calls.append(command)
+        if self.interrupt_on is not None and len(self.calls) == self.interrupt_on:
+            raise KeyboardInterrupt
+        return {"output": command, "complete": True}
+
+    def close(self):
+        pass
+
+
 class Deployment040Tests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -114,6 +130,53 @@ class Deployment040Tests(unittest.TestCase):
             # the fixture maps devices by the port it is asked to open.
             session_factory=lambda pipe: channels["r1" if pipe.endswith(":30003") else "r2"],
         )
+
+    def native_engine(self, channels, opened=None):
+        """Bind each fixture channel as a native target without any real runtime."""
+        engine = self.engine(channels)
+        engine.native_mode = True
+        device_names = {3: "r1", 4: "r2"}
+
+        def open_native(document, binding, topology, expected_uuid=None):
+            name = device_names[binding["device_id"]]
+            channel = channels[name]
+            channel.native_channel = True
+            channel.target_identity = {
+                "vm_uuid": "vm-" + name,
+                "configuration_disk_uuid": "disk-" + name,
+            }
+            if opened is not None:
+                opened.append(expected_uuid)
+            return channel
+
+        engine.open_channel = open_native
+        return engine
+
+    def completed_native_journal(self, root, operation):
+        directory = root / ".deployment-receipts" / operation
+        directory.mkdir(parents=True)
+        journal = OperationJournal(
+            directory / "journal.json",
+            operation,
+            metadata={"status": "in_progress", "devices": ["r1"], "targets": {}, "backups": {}},
+        )
+        journal.record("operation_created", status="created")
+        journal.record_data["targets"]["r1"] = {"vm_uuid": "vm-r1"}
+        journal.record("target_verified", status="verified", device="r1", vm_uuid="vm-r1")
+        _JournalChannel(RecordingChannel(), journal, "r1").exchange("sysname r1")
+        result = {
+            "status": "verified",
+            "operation_id": operation,
+            "configuration_verified": True,
+            "persistence_verified": True,
+        }
+        journal.record("completed", status="verified", native=True, configuration_verified=True)
+        journal.record_data["status"] = "completed"
+        journal.record_data["result"] = result
+        atomic_json(directory / "result.json", result)
+        atomic_json(directory / "r1-transcript.json", [{"command": "sysname r1"}])
+        atomic_json(directory / "journal.json", journal.record_data)
+        return directory
 
     def test_all_backups_before_configuration_and_actual_readback(self):
         channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
@@ -221,7 +284,8 @@ class Deployment040Tests(unittest.TestCase):
                 "persistence_started",
                 "persistence_verified",
                 "completed",
-            } <= stages
+            }
+            <= stages
         )
         self.assertTrue(journal_path.is_file())
 
@@ -281,15 +345,257 @@ class Deployment040Tests(unittest.TestCase):
     def test_recovery_inspection_does_not_verify_failed_final_receipts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for operation, failed_stage in (("d" * 32, "result_write_failed"), ("e" * 32, "transcript_write_failed")):
+            for operation, failed_stage in (
+                ("d" * 32, "result_write_failed"),
+                ("e" * 32, "transcript_write_failed"),
+            ):
                 directory = root / ".deployment-receipts" / operation
                 directory.mkdir(parents=True)
                 journal = OperationJournal(directory / "journal.json", operation)
                 journal.record("completed", status="verified")
                 journal.record(failed_stage, status="unknown", error="receipt failure")
-                journal.record_data.update({"status": "completed", "result": {"status": "verified"}})
+                journal.record_data.update(
+                    {"status": "completed", "result": {"status": "verified"}}
+                )
                 from mcp_hcl.transactions import atomic_json
 
                 atomic_json(directory / "journal.json", journal.record_data)
                 report = inspect_recovery_plan(root, operation)
                 self.assertIn(report["status"], {"unknown", "unverified"})
+
+    def test_journal_commands_carry_unique_identity_and_their_own_outcome(self):
+        channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
+        result = self.engine(channels).run(self.project, "lab")
+        journal = json.loads(
+            Path(result["receipt_directory"], "journal.json").read_text(encoding="utf-8")
+        )
+        events = journal["events"]
+        self.assertEqual([event["seq"] for event in events], list(range(1, len(events) + 1)))
+        self.assertEqual(len({event["event_id"] for event in events}), len(events))
+        self.assertTrue(all(event["occurred_at"] for event in events))
+        starts = {
+            event["event_id"]: event for event in events if event["stage"] == "command_started"
+        }
+        outcomes = [event for event in events if event["stage"] == "command_outcome"]
+        self.assertEqual(len(outcomes), len(starts))
+        for outcome in outcomes:
+            start = starts[outcome["started_event_id"]]
+            self.assertEqual(outcome["command_sha256"], start["command_sha256"])
+            self.assertEqual(outcome["device"], start["device"])
+            self.assertGreater(outcome["seq"], start["seq"])
+        repeated = [
+            event
+            for event in starts.values()
+            if event["command"] == "display current-configuration"
+        ]
+        self.assertGreater(len(repeated), 1)
+        self.assertEqual(len({event["event_id"] for event in repeated}), len(repeated))
+
+    def test_repeated_command_interruption_closes_only_its_own_intent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            operation = "1" * 32
+            directory = root / ".deployment-receipts" / operation
+            directory.mkdir(parents=True)
+            journal = OperationJournal(
+                directory / "journal.json",
+                operation,
+                metadata={"status": "in_progress", "devices": ["r1"], "targets": {}, "backups": {}},
+            )
+            wrapped = _JournalChannel(RecordingChannel(interrupt_on=2), journal, "r1")
+            wrapped.exchange("display current-configuration")
+            with self.assertRaises(KeyboardInterrupt):
+                wrapped.exchange("display current-configuration")
+            events = journal.record_data["events"]
+            starts = [event for event in events if event["stage"] == "command_started"]
+            outcomes = [event for event in events if event["stage"] == "command_outcome"]
+            self.assertEqual(len(starts), 2)
+            self.assertNotEqual(starts[0]["event_id"], starts[1]["event_id"])
+            self.assertEqual(starts[0]["command_sha256"], starts[1]["command_sha256"])
+            self.assertEqual(len(outcomes), 1)
+            self.assertEqual(outcomes[0]["started_event_id"], starts[0]["event_id"])
+            report = inspect_recovery_plan(root, operation)
+            self.assertEqual(report["status"], "unknown")
+            self.assertTrue(report["problems"])
+            self.assertFalse(report["recovery_plan"]["replay_commands"])
+
+    def test_completed_receipt_does_not_mask_an_unclosed_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            operation = "2" * 32
+            directory = root / ".deployment-receipts" / operation
+            directory.mkdir(parents=True)
+            journal = OperationJournal(
+                directory / "journal.json",
+                operation,
+                metadata={
+                    "status": "in_progress",
+                    "devices": ["r1"],
+                    "targets": {"r1": {"vm_uuid": "vm-r1"}},
+                    "backups": {},
+                },
+            )
+            journal.record("operation_created", status="created")
+            journal.record("target_verified", status="verified", device="r1", vm_uuid="vm-r1")
+            command = "display current-configuration"
+            journal.record("command_started", status="pending", device="r1", command=command)
+            journal.record("command_outcome", status="accepted", device="r1", command=command)
+            journal.record("command_started", status="pending", device="r1", command=command)
+            result = {
+                "status": "verified",
+                "operation_id": operation,
+                "configuration_verified": True,
+                "persistence_verified": True,
+            }
+            journal.record("completed", status="verified", native=True, configuration_verified=True)
+            journal.record_data.update({"status": "completed", "result": result})
+            atomic_json(directory / "result.json", result)
+            atomic_json(directory / "r1-transcript.json", [{"command": command}])
+            atomic_json(directory / "journal.json", journal.record_data)
+            report = inspect_recovery_plan(root, operation)
+            self.assertEqual(report["recorded_status"], "verified")
+            self.assertEqual(report["status"], "unknown")
+            self.assertFalse(report["native_verified"])
+            self.assertFalse(report["configuration_verified"])
+            self.assertTrue(report["problems"])
+
+    def test_recovery_inspection_never_promotes_a_synthetic_completed_run(self):
+        channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
+        result = self.engine(channels).run(self.project, "lab")
+        report = inspect_recovery_plan(
+            Path(result["receipt_directory"]).parent.parent, result["operation_id"]
+        )
+        self.assertEqual(report["status"], "unverified")
+        self.assertEqual(report["recorded_status"], "output_received")
+        self.assertEqual(report["evidence_level"], "recorded_receipt_only")
+        self.assertFalse(report["native_verified"])
+        self.assertFalse(report["configuration_verified"])
+        self.assertFalse(report["persistence_verified"])
+        self.assertTrue(report["recovery_plan"]["requires_manual_reconciliation"])
+        self.assertFalse(report["recovery_plan"]["replay_commands"])
+        self.assertFalse(report["current_state_rechecked"])
+
+    def test_recovery_inspection_requires_matching_final_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for case in ("result", "missing_transcript", "invalid_transcript"):
+                with self.subTest(case=case):
+                    operation = {
+                        "result": "3" * 32,
+                        "missing_transcript": "4" * 32,
+                        "invalid_transcript": "5" * 32,
+                    }[case]
+                    directory = self.completed_native_journal(root, operation)
+                    self.assertEqual(inspect_recovery_plan(root, operation)["status"], "verified")
+                    if case == "result":
+                        atomic_json(directory / "result.json", {"tampered": True})
+                    elif case == "missing_transcript":
+                        (directory / "r1-transcript.json").unlink()
+                    else:
+                        atomic_json(directory / "r1-transcript.json", {"not": "a list"})
+                    report = inspect_recovery_plan(root, operation)
+                    self.assertEqual(report["status"], "unknown")
+                    self.assertFalse(report["configuration_verified"])
+                    self.assertFalse(report["persistence_verified"])
+
+    def test_recovery_inspection_reports_missing_journal_as_unverified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            operation = "6" * 32
+            directory = root / ".deployment-receipts" / operation
+            directory.mkdir(parents=True)
+            atomic_json(directory / "result.json", {"status": "verified"})
+            report = inspect_recovery_plan(root, operation)
+            self.assertEqual(report["status"], "unverified")
+            self.assertFalse(report["configuration_verified"])
+            self.assertFalse(report["recovery_plan"]["replay_commands"])
+
+    def test_recovery_inspection_rejects_malformed_events_without_type_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (
+                {},
+                {"events": None},
+                {"events": "not-a-list"},
+                {"events": [None]},
+                {"events": [{"stage": "completed"}]},
+            )
+            for index, metadata in enumerate(cases):
+                with self.subTest(index=index):
+                    operation = f"{index + 7:032x}"
+                    directory = root / ".deployment-receipts" / operation
+                    directory.mkdir(parents=True)
+                    atomic_json(
+                        directory / "journal.json",
+                        {"schema_version": 1, "operation_id": operation, **metadata},
+                    )
+                    report = inspect_recovery_plan(root, operation)
+                    self.assertIn(report["status"], {"unknown", "unverified"})
+                    self.assertFalse(report["configuration_verified"])
+                    self.assertFalse(report["persistence_verified"])
+
+    def test_command_intent_write_failure_fails_closed_before_send(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = OperationJournal(Path(temporary) / "journal.json", "8" * 32)
+            channel = RecordingChannel()
+            wrapped = _JournalChannel(channel, journal, "r1")
+            with patch("mcp_hcl.transactions.atomic_json", side_effect=OSError("receipt full")):
+                with self.assertRaises(OSError):
+                    wrapped.exchange("sysname r1")
+            self.assertEqual(channel.calls, [])
+            events = journal.record_data["events"]
+            self.assertEqual(events[0]["stage"], "command_started")
+            self.assertEqual(events[0]["status"], "pending")
+            self.assertNotIn("command_outcome", [event["stage"] for event in events])
+            self.assertTrue(journal.record_data["write_errors"])
+
+    def test_native_run_persists_target_identity_and_backup_references(self):
+        channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
+        result = self.native_engine(channels).run(self.project, "lab")
+        self.assertEqual(result["status"], "verified")
+        journal = json.loads(
+            Path(result["receipt_directory"], "journal.json").read_text(encoding="utf-8")
+        )
+        for name in ("r1", "r2"):
+            self.assertEqual(journal["targets"][name]["vm_uuid"], "vm-" + name)
+            reference = journal["backups"][name]
+            self.assertTrue(reference["guest_file"].startswith("flash:/mcp_"))
+            self.assertEqual(len(reference["sha256"]), 64)
+            self.assertTrue(reference["local_file"])
+            backup_event = [
+                event
+                for event in journal["events"]
+                if event["stage"] == "backup_verified" and event["device"] == name
+            ][0]
+            self.assertEqual(backup_event["backup"], reference)
+            target_event = [
+                event
+                for event in journal["events"]
+                if event["stage"] == "target_verified" and event["device"] == name
+            ][0]
+            self.assertEqual(target_event["vm_uuid"], "vm-" + name)
+        report = inspect_recovery_plan(
+            Path(result["receipt_directory"]).parent.parent, result["operation_id"]
+        )
+        self.assertEqual(report["status"], "verified")
+        self.assertTrue(report["native_verified"])
+        self.assertEqual(report["evidence_level"], "native_verified_receipt")
+        self.assertFalse(report["problems"])
+
+    def test_restore_keeps_same_vm_uuid_binding_and_never_replays_commands(self):
+        channels = {"r1": FakeComware("r1"), "r2": FakeComware("r2")}
+        opened = []
+        engine = self.native_engine(channels, opened)
+        backup = engine.backup(self.project, "lab", "r1")
+        self.assertTrue(backup["backup_verified"])
+        self.assertEqual(backup["backup"]["vm_uuid"], "vm-r1")
+        before = len(channels["r1"].history)
+        restored = engine.restore(self.project, "lab", backup["backup_id"])
+        self.assertTrue(restored["rollback_verified"])
+        self.assertEqual(opened, [None, "vm-r1"])
+        replayed = [
+            entry["command"]
+            for entry in channels["r1"].history[before:]
+            if entry["command"].startswith(("sysname ", "ip address ", "interface "))
+        ]
+        self.assertEqual(replayed, [])

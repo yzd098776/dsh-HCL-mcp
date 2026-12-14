@@ -27,7 +27,12 @@ from mcp_hcl.live_target import (
 from mcp_hcl.runtime_binding import RuntimeBinding
 from mcp_hcl.services import Acl
 from mcp_hcl.startup import StartupConfig
-from mcp_hcl.transactions import OperationJournal, atomic_json, inspect_recovery_plan
+from mcp_hcl.transactions import (
+    OperationJournal,
+    atomic_json,
+    command_digest,
+    inspect_recovery_plan,
+)
 
 
 class _JournalChannel:
@@ -42,17 +47,21 @@ class _JournalChannel:
         return getattr(self._channel, name)
 
     def exchange(self, command, **kwargs):
-        self._journal.record(
+        command_sha256 = command_digest(command)
+        # The intent must be durable before the command can reach the device;
+        # a failed receipt write fails closed instead of sending untracked input.
+        started = self._journal.record(
             "command_started",
             status="pending",
             device=self._device,
             command=command,
+            command_sha256=command_sha256,
             required=True,
         )
         try:
             result = self._channel.exchange(command, **kwargs)
         except Exception as exc:
-            outcome = getattr(exc, "detail", {}).get("command_outcome", "unknown")
+            outcome = (getattr(exc, "detail", None) or {}).get("command_outcome", "unknown")
             self._journal.record(
                 "command_outcome",
                 status=(
@@ -62,11 +71,20 @@ class _JournalChannel:
                 ),
                 device=self._device,
                 command=command,
+                command_sha256=command_sha256,
+                started_event_id=started["event_id"],
+                started_seq=started["seq"],
             )
             raise
         outcome = "rejected" if getattr(result, "get", lambda *_: None)("rejected") else "accepted"
         self._journal.record(
-            "command_outcome", status=outcome, device=self._device, command=command
+            "command_outcome",
+            status=outcome,
+            device=self._device,
+            command=command,
+            command_sha256=command_sha256,
+            started_event_id=started["event_id"],
+            started_seq=started["seq"],
         )
         return result
 
@@ -230,12 +248,12 @@ class Deployment:
             raise ValueError("Invalid deployment operation ID")
         return inspect_recovery_plan(self.store.output_root, operation)
 
-    def _backup(self, channel, device, directory, operation, on_saved=None):
+    def _backup(self, channel, device, directory, operation, on_saved=None, guest_file=None):
         ensure_user_view(channel)
         channel.exchange("screen-length disable")
         startup = self.startup.capture(channel, directory, device)
         before = config_text(channel.exchange("display current-configuration")["output"])
-        guest = f"flash:/mcp_{operation}_{device}_before.cfg"
+        guest = guest_file or f"flash:/mcp_{operation}_{device}_before.cfg"
         local = directory / (device + ".cfg")
         local.write_text(before, encoding="utf-8")
         record = {
@@ -333,7 +351,15 @@ class Deployment:
         journal = OperationJournal(
             directory / "journal.json",
             operation,
-            metadata={"status": "in_progress", "devices": list(selected)},
+            metadata={
+                "status": "in_progress",
+                "devices": list(selected),
+                # Identity and backup references stay with the durable record
+                # so a later inspection can audit which target and files the
+                # operation touched without reopening a console.
+                "targets": {},
+                "backups": {},
+            },
         )
         journal.record("operation_created", status="created")
         backups = {}
@@ -354,25 +380,52 @@ class Deployment:
                     wrapped = _JournalChannel(channel, journal, device)
                     channels[device] = wrapped
                     stack.callback(wrapped.close)
+                    identity = getattr(channel, "target_identity", None)
+                    live_target = target_summary(identity) if identity else None
+                    journal.record_data["targets"][device] = live_target
                     journal.record(
                         "target_verified",
-                        status="verified" if getattr(channel, "target_identity", None) else "unverified",
+                        status="verified" if live_target else "unverified",
                         device=device,
-                        vm_uuid=getattr(channel, "target_identity", {}).get("vm_uuid"),
+                        vm_uuid=(identity or {}).get("vm_uuid") if identity else None,
+                        live_target=live_target,
                     )
                 for device in selected:
-
-                    journal.record("backup_started", status="started", device=device)
+                    guest_file = f"flash:/mcp_{operation}_{device}_before.cfg"
+                    journal.record(
+                        "backup_started",
+                        status="started",
+                        device=device,
+                        guest_file=guest_file,
+                    )
 
                     def saved(record):
                         backups[device] = record
                         modified.append(device)
 
                     backups[device] = self._backup(
-                        channels[device], device, directory, operation, on_saved=saved
+                        channels[device],
+                        device,
+                        directory,
+                        operation,
+                        on_saved=saved,
+                        guest_file=guest_file,
                     )
                     modified.remove(device)
-                    journal.record("backup_verified", status="verified", device=device)
+                    reference = {
+                        "device": device,
+                        "guest_file": backups[device]["guest_file"],
+                        "local_file": backups[device]["local_file"],
+                        "sha256": backups[device]["sha256"],
+                        "vm_uuid": backups[device].get("vm_uuid"),
+                    }
+                    journal.record_data["backups"][device] = reference
+                    journal.record(
+                        "backup_verified",
+                        status="verified",
+                        device=device,
+                        backup=reference,
+                    )
                     steps.append(
                         {
                             "device": device,
@@ -534,7 +587,18 @@ class Deployment:
         }
         if failure_detail is not None:
             result["errors"][0]["detail"] = failure_detail
-        journal.record("completed", status="verified" if complete else "partial")
+        journal.record(
+            "completed",
+            # A completed synthetic run is recorded as output_received, never
+            # as native verification: inspection must not promote history.
+            status="verified"
+            if complete and native
+            else ("output_received" if complete else "partial"),
+            native=native,
+            configuration_verified=complete and native,
+            persistence_verified=complete and native,
+            verified_scope=result["verified_scope"],
+        )
         journal.record_data["status"] = "completed" if complete else "partial"
         journal.record_data["result"] = result
         try:
