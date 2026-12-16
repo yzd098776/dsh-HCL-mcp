@@ -84,9 +84,12 @@ _PLAN_LIMIT = 8 * 1024 * 1024
 _COMMAND_LIMIT = 4 * 1024 * 1024
 _TREE_CHUNK = 1024 * 1024
 _OPERATION_ID = re.compile(r"[0-9a-f]{32}")
+_PLAN_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 _WORKINGDIR = re.compile(r"(?m)^    workingdir = [^\r\n]*")
 _TRACKED_FILES = ("project.json", "deviceversion.txt")
 _TRACKED_DIRS = ("ConfigDisk", "DeviceConfig", "SerialFile")
+_RECEIPT_HASH_KEYS = ("bindings_sha256", "plan_sha256", "commands_sha256")
+_RESTAGE_STAGE_ORIGIN = "restaged_from_current_source"
 
 _RUNTIME_NOTE = (
     "Offline static check only: no HCL/VirtualBox/MCP process was started or "
@@ -204,6 +207,52 @@ def _identity(document: ProjectDocument) -> dict[str, tuple[str, int]]:
     }
 
 
+def _verify_receipt_hashes(receipt: dict[str, Any], computed: dict[str, Any]) -> None:
+    """Check declared artifact hashes on a new restage receipt.
+
+    Legacy receipts written by ``stage_plan`` / ``stage_copy`` never declared
+    artifact hashes; they remain accepted as provenance and their bytes are
+    still hashed from disk for the fingerprint.  A receipt carrying
+    ``stage_origin=restaged_from_current_source`` (or any one of the hash
+    fields) must declare all three and match the bytes just read, so a second
+    restage cannot mistake modified commands or plan for inspected history.
+    """
+
+    origin = receipt.get("stage_origin")
+    declared = [key for key in _RECEIPT_HASH_KEYS if key in receipt]
+    if origin is not None and origin != _RESTAGE_STAGE_ORIGIN:
+        raise StageIssue("invalid", f"stage-receipt.json has unsupported stage_origin {origin!r}")
+    if origin != _RESTAGE_STAGE_ORIGIN and not declared:
+        return
+    missing = [key for key in _RECEIPT_HASH_KEYS if key not in receipt]
+    if missing:
+        raise StageIssue(
+            "invalid",
+            "stage-receipt.json declares restage hashes incompletely: missing "
+            + ", ".join(missing),
+        )
+    if receipt["bindings_sha256"] != computed["bindings_sha256"]:
+        raise StageIssue(
+            "invalid", "stage-receipt.json bindings_sha256 does not match bindings.json"
+        )
+    if receipt["plan_sha256"] != computed["plan_sha256"]:
+        raise StageIssue("invalid", "stage-receipt.json plan_sha256 does not match plan.json")
+    declared_commands = receipt["commands_sha256"]
+    expected_commands = computed["commands_sha256"]
+    if not isinstance(declared_commands, dict):
+        raise StageIssue("invalid", "stage-receipt.json commands_sha256 must be an object")
+    if set(declared_commands) != set(expected_commands):
+        raise StageIssue(
+            "invalid",
+            "stage-receipt.json commands_sha256 does not cover the plan's command artifacts",
+        )
+    for key in sorted(expected_commands):
+        if declared_commands.get(key) != expected_commands[key]:
+            raise StageIssue(
+                "invalid", f"stage-receipt.json commands_sha256 does not match command {key!r}"
+            )
+
+
 def _inspect_stage_artifacts(stage_dir: Path, stage_doc: ProjectDocument) -> dict[str, Any]:
     """Validate staged MCPArtifacts with the P0 binding reader plus provenance.
 
@@ -296,6 +345,10 @@ def _inspect_stage_artifacts(stage_dir: Path, stage_doc: ProjectDocument) -> dic
         plan_id, name, model = device.get("id"), device.get("name"), device.get("model")
         if not all(isinstance(value, str) for value in (plan_id, name, model)):
             raise StageIssue("invalid", "plan.json device lacks string id/name/model")
+        if not _PLAN_ID.fullmatch(plan_id):
+            # P0's load_staged_bindings already enforces this; repeat it here
+            # because plan_id becomes a command file name under commands/.
+            raise StageIssue("invalid", f"plan.json device id is not a safe name: {plan_id!r}")
         if plan_id in seen_plan_ids:
             raise StageIssue("invalid", f"plan.json repeats device id {plan_id!r}")
         seen_plan_ids.add(plan_id)
@@ -325,20 +378,27 @@ def _inspect_stage_artifacts(stage_dir: Path, stage_doc: ProjectDocument) -> dic
             path, f"MCPArtifacts/commands/{plan_id}.txt", _COMMAND_LIMIT
         )
 
+    computed = {
+        "bindings_sha256": _sha256(bindings_bytes),
+        "plan_sha256": _sha256(plan_bytes),
+        "commands_sha256": {key: _sha256(value) for key, value in commands.items()},
+    }
+    _verify_receipt_hashes(receipt, computed)
+
     return {
         "bindings_map": bindings_map,
         "bindings": bindings_obj,
         "plan": plan_obj,
         "plan_order": plan_order,
         "plan_bytes": plan_bytes,
-        "plan_sha256": _sha256(plan_bytes),
+        "plan_sha256": computed["plan_sha256"],
         "commands": commands,
-        "commands_sha256": {key: _sha256(value) for key, value in commands.items()},
+        "commands_sha256": computed["commands_sha256"],
         "receipt": receipt,
         "receipt_bytes": receipt_bytes,
         "receipt_sha256": _sha256(receipt_bytes),
         "bindings_bytes": bindings_bytes,
-        "bindings_sha256": _sha256(bindings_bytes),
+        "bindings_sha256": computed["bindings_sha256"],
     }
 
 
@@ -590,28 +650,19 @@ def restage(
     old_project_name = old_doc.metadata.get("projectInfo", {}).get("name")
     environment_root = os.environ.get("MCP_HCL_OUTPUT_ROOT")
     if output_root is not None:
-        out_root = Path(output_root)
+        raw_out_root = Path(output_root)
     elif environment_root:
-        out_root = Path(environment_root)
+        raw_out_root = Path(environment_root)
     elif old_root.parent.name == old_project_name:
         # Conventional layout: <output-root>/<stage-name>/<project-dir>.
-        out_root = old_root.parent.parent
+        raw_out_root = old_root.parent.parent
     else:
         raise RestageError(
             "cannot infer the stage output root from the old stage path; pass --output-root"
         )
-    try:
-        out_root = out_root.resolve()
-    except OSError as exc:
-        raise RestageError(f"invalid output root: {exc}") from exc
-    if out_root == source_root or out_root.is_relative_to(source_root):
-        raise RestageError("stage output root must not be the source project or inside it")
-    if not out_root.exists():
-        # _stage creates the root later; do not create anything before all
-        # identity checks above have passed.
-        pass
-    elif not _plain_dir(out_root):
-        raise RestageError("stage output root exists but is linked or not a directory")
+    out_root = _safe_output_root(
+        raw_out_root, source_root=source_root, old_root=old_root, stage_name=stage_name
+    )
 
     try:
         source_store = ProjectStore([source_root], out_root)
@@ -805,9 +856,16 @@ def restage(
         if _stage_fingerprint(old_tree_after, bundle_after) != old_fingerprint:
             raise RestageError("old stage changed during restage; nothing was published")
 
+        if not _plain_dir(out_root):
+            raise RestageError(
+                "stage output root became linked or missing during restage; nothing was published"
+            )
+        if os.path.lexists(final_root):
+            raise RestageError(
+                "another stage appeared at the target directory; nothing was published"
+            )
         os.rename(temp_root, final_root)
         temp_root = None
-        published = True
         try:
             final_doc = _read_document(final_project)
             final_doc.summary()
@@ -817,6 +875,9 @@ def restage(
             final_map = load_staged_bindings(final_store, final_doc)
             if set(final_map) != set(bundle["bindings_map"]):
                 raise RestageError("published stage binds a different plan device set")
+            final_bundle = _inspect_stage_artifacts(final_project, final_doc)
+            if set(final_bundle["bindings_map"]) != set(bundle["bindings_map"]):
+                raise RestageError("published stage artifacts cover a different plan device set")
             for plan_id, row in checked_rows.items():
                 bound = final_map[plan_id]
                 if (
@@ -865,6 +926,50 @@ def restage(
 
 def _stage_fingerprint(tree: dict[str, Any], bundle: dict[str, Any]) -> str:
     return _sha256(f"{tree['sha256']}\n{_artifact_fingerprint(bundle)}".encode("ascii"))
+
+
+def _safe_output_root(raw: Path, *, source_root: Path, old_root: Path, stage_name: str) -> Path:
+    """Validate the requested output root as written, before resolving links.
+
+    The raw path and every existing ancestor must be unlinked directories; a
+    junction or symlink is never followed silently.  The resolved root may be
+    the parent of the old stage (the conventional layout), but neither it nor
+    the new stage directory may enter the old stage or source, equal them, or
+    contain either of them.
+    """
+
+    if ".." in raw.parts:
+        raise RestageError("stage output root must not contain '..' path components")
+    raw_path = raw if raw.is_absolute() else Path.cwd() / raw
+    if not raw_path.anchor:
+        raise RestageError(f"invalid output root: {raw}")
+    probe = Path(raw_path.anchor)
+    for part in raw_path.parts[1:]:
+        probe = probe / part
+        if not os.path.lexists(probe):
+            break
+        if not _unlinked(probe):
+            raise RestageError(f"stage output root path has a linked component: {probe}")
+        if not probe.is_dir():
+            if probe == raw_path:
+                raise RestageError("stage output root exists but is not a directory")
+            raise RestageError(f"stage output root ancestor is not a directory: {probe}")
+    try:
+        out_root = raw_path.resolve()
+    except OSError as exc:
+        raise RestageError(f"invalid output root: {exc}") from exc
+    if out_root == source_root or out_root.is_relative_to(source_root):
+        raise RestageError("stage output root must not be the source project or inside it")
+    if out_root == old_root or out_root.is_relative_to(old_root):
+        raise RestageError("stage output root must not be the old stage or inside it")
+    final_root = out_root / stage_name
+    if final_root == source_root or source_root.is_relative_to(final_root):
+        raise RestageError(f"new stage target would be or contain the source project: {final_root}")
+    if final_root == old_root or old_root.is_relative_to(final_root):
+        raise RestageError(f"stage already exists or would contain the old stage: {final_root}")
+    if os.path.lexists(final_root):
+        raise RestageError(f"Stage already exists: {final_root}")
+    return out_root
 
 
 def _print_preflight(report: dict[str, Any], as_json: bool) -> None:

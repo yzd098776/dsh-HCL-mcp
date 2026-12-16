@@ -9,8 +9,12 @@
 
 - **能力与边界**：离线规划、校验、staging 与配置生成；经 HCL telnet 桥的只读回读；
   受 `MCP_HCL_ALLOW_LIVE_WRITE` 门控、只接受带回执和身份绑定的 staged 工程的设备配置。
-  服务不创建虚拟机、不画线缆、不启动 guest，不声称 `connectivity_verified`、
-  `guest_boot_verified` 或 `full_live_gate_passed`。
+  服务不创建虚拟机、不画线缆、不启动 guest，也不声称 `guest_boot_verified` 或
+  `full_live_gate_passed`。`hcl_verify_connectivity` 仅在本操作原生、已绑定目标的
+  控制台 ping 返回完整统计（发送/接收等于请求数且 0% 丢包）时报告
+  `connectivity_verified=true`；该标志只限本次实测 ping，`guest_boot_verified`
+  保持 false，`full_live_gate_passed` 是独立的全量验收门结果，单次 ping 或软件
+  测试都不能使其通过。
 - **工具安全注解**（`src/mcp_hcl/tool_annotations.py`）：55 个工具分为
   **24 只读 / 15 设备破坏性 / 16 其它**。`hcl_backup_config` 归入设备破坏性组：
   它先保存 guest 备份，再执行 `configuration replace file` 做还原预检，实际会改写

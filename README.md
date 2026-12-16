@@ -136,18 +136,24 @@ for the exact guarantees.
   runs a restore preflight (`configuration replace file`) that rewrites the
   running configuration, so its annotation is destructive and it follows the
   same write gate and staged-project rules as `hcl_restore_config`.
-- **Evidence over claims**: read tools report `native_readback_verified`, and
-  the contract keeps `connectivity_verified` / `guest_boot_verified` /
-  `full_live_gate_passed` false because the server cannot prove those.
+- **Evidence over claims**: read tools report `native_readback_verified`.
+  `hcl_verify_connectivity` reports `connectivity_verified: true` only for this
+  operation's native, target-bound console ping with complete statistics
+  (sent/received equal to the requested count and 0% loss); the flag is limited
+  to that measured ping. `guest_boot_verified` remains false, and
+  `full_live_gate_passed` is an independent full-acceptance-gate result that no
+  single ping or software test sets.
 - **No secrets**: stores no credentials; lab device logins stay inside the
   emulated network.
 
 ## Status and evidence
 
-- Verified on a real Windows HCL install: read-only tools return
-  `native_readback_verified: true` over the telnet bridge (14 ports, VLAN 1,
-  empty QoS DB, security audit, health and diff), after a restart and a fresh
-  staging round.
+- Verified on a real Windows HCL install on 2026-10-21 (historical observation,
+  not re-run by this round of offline maintenance changes): read-only tools
+  returned `native_readback_verified: true` over the telnet bridge (14 ports,
+  VLAN 1, empty QoS DB, security audit, health and diff), after a restart and a
+  fresh staging round. This round did not start HCL, VirtualBox or a guest and
+  made no device writes.
 - Boundary documented in [真实 HCL 观测](docs/hcl-live-findings.md): restart
   invalidates a staged copy's config-disk UUID, so use
   `mcp-hcl-project restage` against the current original project; HCL's GUI
@@ -166,8 +172,10 @@ python -m venv .venv
 Module responsibilities and code style: [docs/development.md](docs/development.md).
 Contracts and schemas: [docs/contract-v2.md](docs/contract-v2.md),
 [docs/offline-contracts.json](docs/offline-contracts.json).
-A handful of tests exercise signed PowerShell helpers and need an execution
-policy that permits them.
+Several software tests run unsigned PowerShell helper scripts from this
+checkout and therefore need an execution policy that permits them to run. An
+environment/policy refusal is recorded as a failed test in the verification
+receipt and logs, never as a pass.
 
 ## Documentation
 

@@ -18,16 +18,18 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_project_build import configure_fixture, explicit_map, snapshot
 
 from mcp_hcl import project_cli
 from mcp_hcl.catalog import HclCatalog
-from mcp_hcl.live_target import load_staged_bindings
+from mcp_hcl.console import ConsoleError
+from mcp_hcl.live_target import TargetResolver, load_staged_bindings
 from mcp_hcl.project import ProjectStore, _read_document
 from mcp_hcl.project_build import stage_plan
-from mcp_hcl.runtime_binding import _vdi_uuid_bytes, vdi_disk_uuid
+from mcp_hcl.runtime_binding import RuntimeBinding, _vdi_uuid_bytes, vdi_disk_uuid
 from mcp_hcl.tool_annotations import (
     DEVICE_MUTATING_TOOLS,
     OTHER_TOOLS,
@@ -516,6 +518,250 @@ class RestageTests(MaintenanceFixture):
         self.assertIn("already exists", str(caught.exception))
         self.assertEqual(snapshot(self.root), before)
 
+    def test_restage_rejects_linked_output_roots_and_old_stage_targets(self):
+        old_project, _ = self.build_old_stage()
+        target = self.root / "real-output"
+        target.mkdir()
+        link = self.root / "linked-output"
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        self.addCleanup(lambda: os.rmdir(link) if os.path.lexists(link) else None)
+        plain_file = self.root / "plain-file"
+        plain_file.write_bytes(b"not a directory")
+        before = snapshot(self.root)
+
+        linked_roots = (str(link), str(link / "nested"))
+        for bad_root in linked_roots:
+            with self.subTest(kind="linked root", bad_root=bad_root):
+                with self.assertRaises(project_cli.RestageError) as caught:
+                    self.restage(old_project, output_root=bad_root)
+                self.assertIn("linked component", str(caught.exception))
+
+        for bad_root in (str(old_project), str(old_project / "inside")):
+            with self.subTest(kind="old stage", bad_root=bad_root):
+                with self.assertRaises(project_cli.RestageError) as caught:
+                    self.restage(old_project, output_root=bad_root)
+                self.assertIn("must not be the old stage or inside it", str(caught.exception))
+
+        with self.assertRaises(project_cli.RestageError) as caught:
+            self.restage(old_project, stage_name="lab1", output_root=str(self.source.parent))
+        self.assertIn(
+            "new stage target would be or contain the source project", str(caught.exception)
+        )
+
+        with self.assertRaises(project_cli.RestageError) as caught:
+            self.restage(old_project, output_root=str(self.root / "elsewhere" / ".." / "staged"))
+        self.assertIn("must not contain '..'", str(caught.exception))
+
+        with self.assertRaises(project_cli.RestageError) as caught:
+            self.restage(old_project, output_root=str(plain_file))
+        self.assertIn("exists but is not a directory", str(caught.exception))
+
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_unsafe_plan_id_is_rejected_before_command_paths_are_used(self):
+        old_project, _ = self.build_old_stage()
+        plan_path = old_project / "MCPArtifacts" / "plan.json"
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan["devices"][0]["id"] = "../escape"
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        before = snapshot(self.root)
+
+        report = project_cli.preflight(str(self.source), str(old_project))
+
+        self.assertEqual(report["status"], "invalid")
+        checks = {check["name"]: check for check in report["checks"]}
+        self.assertEqual(checks["stage_artifacts"]["state"], "invalid")
+        self.assertIn("not a safe name", checks["stage_artifacts"]["detail"])
+        with self.assertRaises(project_cli.RestageError) as caught:
+            self.restage(old_project)
+        self.assertIn("old stage rejected (invalid)", str(caught.exception))
+        self.assertIn("not a safe name", str(caught.exception))
+        self.assertEqual(snapshot(self.root), before)
+        self.assertFalse((self.output / "restaged").exists())
+
+    def test_restaged_receipt_hashes_are_verified(self):
+        old_project, _ = self.build_old_stage()
+        new_project = Path(self.restage(old_project)["project_directory"])
+        artifacts = new_project / "MCPArtifacts"
+        receipt_path = artifacts / "stage-receipt.json"
+        tracked = (
+            artifacts / "bindings.json",
+            artifacts / "plan.json",
+            artifacts / "commands" / "r1.txt",
+            receipt_path,
+        )
+        originals = {path: path.read_bytes() for path in tracked}
+
+        def restore():
+            for path, data in originals.items():
+                path.write_bytes(data)
+
+        def append_newline(path):
+            def mutate():
+                path.write_bytes(path.read_bytes() + b"\n")
+
+            return mutate
+
+        def change_receipt(change):
+            def mutate():
+                receipt = json.loads(originals[receipt_path].decode("utf-8"))
+                change(receipt)
+                receipt_path.write_text(
+                    json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+
+            return mutate
+
+        def drop_commands(receipt):
+            del receipt["commands_sha256"]
+
+        def wrong_origin(receipt):
+            receipt["stage_origin"] = "manual_stage"
+
+        cases = (
+            (
+                "bindings hash",
+                append_newline(artifacts / "bindings.json"),
+                "bindings_sha256 does not match bindings.json",
+            ),
+            (
+                "plan hash",
+                append_newline(artifacts / "plan.json"),
+                "plan_sha256 does not match plan.json",
+            ),
+            (
+                "command hash",
+                append_newline(artifacts / "commands" / "r1.txt"),
+                "commands_sha256 does not match command 'r1'",
+            ),
+            (
+                "incomplete receipt",
+                change_receipt(drop_commands),
+                "declares restage hashes incompletely: missing commands_sha256",
+            ),
+            (
+                "unknown origin",
+                change_receipt(wrong_origin),
+                "unsupported stage_origin",
+            ),
+        )
+        for label, mutate, expected in cases:
+            with self.subTest(case=label):
+                try:
+                    mutate()
+                    report = project_cli.preflight(str(self.source), str(new_project))
+                finally:
+                    restore()
+                checks = {check["name"]: check for check in report["checks"]}
+                self.assertEqual(report["status"], "invalid")
+                self.assertEqual(checks["stage_artifacts"]["state"], "invalid")
+                self.assertIn(expected, checks["stage_artifacts"]["detail"])
+        self.assertEqual(
+            project_cli.preflight(str(self.source), str(new_project))["status"], "static_ready"
+        )
+
+    @unittest.skipUnless(os.name == "nt", "native RuntimeBinding requires Windows")
+    def test_restaged_stage_binds_through_p0_while_the_stale_old_stage_is_refused(self):
+        old_project, _ = self.build_old_stage()
+        # The stale stage still has the pre-restart disk for device 3 while the
+        # running VM now mounts the recreated source disk (device 1, new UUID).
+        old_uuid = str(uuid.uuid4())
+        self.assertNotEqual(old_uuid, self.source_uuid[1])
+        write_vdi(old_project / "ConfigDisk" / "device3.vdi", old_uuid)
+        new_project = Path(self.restage(old_project)["project_directory"])
+
+        profile = self.root / "profile"
+        vm_uuid = str(uuid.uuid4())
+        descriptors = (
+            (
+                "lab-device3",
+                3,
+                old_project / "ConfigDisk" / "device3.vdi",
+                self.source_uuid[1],
+                self.source / "ConfigDisk" / "device1.vdi",
+            ),
+            (
+                "lab-device1",
+                1,
+                new_project / "ConfigDisk" / "device1.vdi",
+                self.source_uuid[1],
+                self.source / "ConfigDisk" / "device1.vdi",
+            ),
+            (
+                "lab-device2",
+                2,
+                new_project / "ConfigDisk" / "device2.vdi",
+                self.source_uuid[2],
+                self.source / "ConfigDisk" / "device2.vdi",
+            ),
+        )
+        values = {}
+        for name, device_id, expected_disk, disk_uuid, disk_location in descriptors:
+            config = profile / "HCL VMs" / "lab" / f"device{device_id}" / (name + ".vbox")
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(
+                f'<VirtualBox><Machine name="{name}" uuid="{{{vm_uuid}}}"><MediaRegistry>'
+                f'<HardDisks><HardDisk uuid="{{{disk_uuid}}}" '
+                f'location="{disk_location.as_posix()}"/></HardDisks></MediaRegistry>'
+                f'<Hardware><UART><Port hostMode="HostPipe" server="true" '
+                f'path="\\\\.\\pipe\\{name}"/></UART></Hardware><StorageControllers>'
+                f'<StorageController><AttachedDevice type="HardDisk">'
+                f'<Image uuid="{{{disk_uuid}}}"/></AttachedDevice></StorageController>'
+                f"</StorageControllers></Machine></VirtualBox>",
+                encoding="utf-8",
+            )
+            values[name] = {
+                "name": name,
+                "UUID": vm_uuid,
+                "VMState": "running",
+                "CfgFile": str(config),
+                "IDE-0-0": str(expected_disk),
+            }
+
+        def run(args, **kwargs):
+            if args[0] == "powershell.exe":
+                data = json.dumps(
+                    {"profile": str(profile), "sid": "S-1-5-21-1", "vbox": "D:/VBox"}
+                ).encode()
+            else:
+                data = "\n".join(
+                    key + "=" + json.dumps(value) for key, value in values[args[2]].items()
+                ).encode()
+            return SimpleNamespace(returncode=0, stdout=data)
+
+        store = ProjectStore([self.output], self.output)
+        resolver = TargetResolver(store, runtime=RuntimeBinding(runner=run), native=True)
+        with patch("mcp_hcl.runtime_binding.current_session", return_value=1):
+            old_doc = _read_document(old_project)
+            old_bindings = load_staged_bindings(store, old_doc)
+            with self.assertRaises(ConsoleError) as raised:
+                resolver.bind(old_doc, old_bindings["r1"], "lab", verify_listener=False)
+            self.assertIn("no configuration disk bound", str(raised.exception))
+            self.assertFalse(raised.exception.detail.get("sent", False))
+
+            new_doc = _read_document(new_project)
+            new_bindings = load_staged_bindings(store, new_doc)
+            target = resolver.bind(new_doc, new_bindings["r1"], "lab", verify_listener=False)
+
+        self.assertEqual(target.plan_id, "r1")
+        self.assertEqual(target.device_id, 1)
+        self.assertEqual(target.evidence_level, "staged_and_runtime_identity")
+        self.assertEqual(target.vm_uuid, vm_uuid)
+        self.assertEqual(target.configuration_disk_uuid, self.source_uuid[1])
+        self.assertEqual(target.configuration_disk_binding, "disk_uuid")
+        self.assertEqual(
+            Path(target.configuration_disk).resolve(),
+            (new_project / "ConfigDisk" / "device1.vdi").resolve(),
+        )
+        self.assertEqual(Path(target.project_path), new_project.resolve())
+
     def test_restage_accepts_explicit_output_root_and_detects_source_change(self):
         old_project, _ = self.build_old_stage()
         alternative = self.root / "other-stages"
@@ -684,8 +930,17 @@ class BackupAnnotationTests(unittest.TestCase):
         paths = sorted((root / "docs").glob("*.md")) + [root / "README.md", root / "HANDOFF.md"]
         for path in paths:
             text = path.read_text(encoding="utf-8")
-            self.assertNotIn("work/", text, path.name)
-            self.assertNotIn("work\\", text, path.name)
+            for script in (
+                "preflight.py",
+                "restage_after_reboot.py",
+                "post_restart_checklist.py",
+                "probe_read_tools_telnet.py",
+                "verify_native_chain.py",
+                "verify_full_chain.py",
+                "verify_rollback_fault.py",
+                "restore_live_state.py",
+            ):
+                self.assertNotIn(script, text, path.name)
             self.assertNotIn("14 destructive device-mutating", text, path.name)
             self.assertNotIn("330 项", text, path.name)
             self.assertNotIn("346 项", text, path.name)

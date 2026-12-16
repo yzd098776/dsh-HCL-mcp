@@ -208,8 +208,9 @@ steps 是 `backup_and_restore_preflight/verified` + 6 条 `command/accepted` +
 `rollback_verified=true`，回滚后 `display current-configuration` 的 digest 与
 baseline 逐字节相同（`ce75447e…`）。
 
-`connectivity_verified`/`guest_boot_verified`/`full_live_gate_passed` 仍恒为 false，
-这是合同里写死的：MCP 从不声称验证过 guest 启动或端到端连通性。
+`connectivity_verified` 仅在原生、已绑定目标的控制台 ping 返回完整统计（发送/接收
+等于请求数且 0% 丢包）时可为 true，只限本次实测 ping；`guest_boot_verified` 保持
+false，`full_live_gate_passed` 是独立的全量验收门结果，不由单次 ping 或软件测试提升。
 
 ### 两处断点是怎么修的
 
@@ -469,8 +470,9 @@ VM 已在跑。此时任何依赖 `.net` 设备段的工具（`hcl_inspect_proje
 - native 证据闭合靠两处改造：staged 副本按 **VDI disk UUID** 绑定运行中 VM 的磁盘
   （不再要求路径相同）；telnet 桥的身份判据换成跨完整性级别的
   "唯一监听 PID + 镜像名 + session + HCL 桥日志里的 pipe 映射"。
-- `connectivity_verified`、`guest_boot_verified`、`full_live_gate_passed` 按合同
-  恒为 false：MCP 不声称验证过 guest 启动或端到端连通性。
+- `connectivity_verified` 只限本次原生、已绑定目标的 ping 完整统计（发送/接收等于
+  请求数且 0% 丢包）；`guest_boot_verified` 保持 false，`full_live_gate_passed`
+  是独立的全量验收门结果，单次 ping 或软件测试都不能使其通过。
 - 对运行中的设备下发命令走 telnet（`hcl_console_exec`）；带备份与回滚的批量配置
   走 staged 工程 + `hcl_apply_*` / `hcl_live_deploy`。
 - `.dsh` 工作区带 Low 强制标签，其下的解释器会让 `VBoxManage` 的 COM 调用
