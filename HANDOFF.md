@@ -87,10 +87,13 @@ mcp-hcl-project restage --source C:\Users\me\HCL\Projects\lab --from-stage D:\mc
   2026-10-21 的真实 HCL 验证（telnet 桥、VDI disk UUID 绑定、native `verified` 的
   备份/部署/回滚、只读工具复验、重启后重新 stage 的背景）。这些是历史观测，不是
   本轮离线变更重新执行的结果；本轮未启动 HCL/VirtualBox/guest，未做设备写操作。
-- **CI 与发布**：软件门槛由 `.github/workflows/software-ci.yml` 在 Windows/Python
-  3.12 上执行；发布与环境验证以对应提交的 Actions 结果和实际授权为准。本文件不
-  引用仓库外未纳入仓库的脚本或回执作为交付依赖；历史原始日志保留在仓库历史与私有
-  证据目录中。
+- **CI 与发布**：`.github/workflows/software-ci.yml` 在 Windows/Python 3.12 上执行
+  Ruff 与完整离线测试，并在独立 runner 上构建、安装 wheel 与 sdist 验证 55 工具/6
+  资源契约；`.github/workflows/offline-stdio-ci.yml` 在 Windows（Python 3.11/3.12，
+  完整套件）和 Ubuntu（Python 3.11/3.12，显式 POSIX 离线白名单）上执行离线套件与
+  已安装入口的 stdio smoke，另有一条 Ubuntu 3.12 无约束依赖兼容 lane。发布与环境
+  验证以对应提交的 Actions 结果和实际授权为准。本文件不引用仓库外未纳入仓库的脚本
+  或回执作为交付依赖；历史原始日志保留在仓库历史与私有证据目录中。
 
 ## 下一步
 
