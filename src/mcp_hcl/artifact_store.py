@@ -10,9 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-
-def linked(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+from mcp_hcl.path_safety import linked
 
 
 def tree_hash(directory: Path) -> dict[str, str]:

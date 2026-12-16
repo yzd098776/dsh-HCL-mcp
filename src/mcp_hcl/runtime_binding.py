@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import UUID
 
 from mcp_hcl.console import ConsoleError, endpoint
+from mcp_hcl.path_safety import linked
 
 
 def fail(message):
@@ -24,10 +25,7 @@ def fail(message):
 
 
 def unlinked(path: Path):
-    if any(
-        item.is_symlink() or getattr(item, "is_junction", lambda: False)()
-        for item in (path, *path.parents)
-    ):
+    if any(linked(item) for item in (path, *path.parents)):
         fail("Runtime identity paths cannot contain links")
 
 

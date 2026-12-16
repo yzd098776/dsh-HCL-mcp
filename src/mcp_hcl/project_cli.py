@@ -55,6 +55,7 @@ from typing import Any
 from uuid import uuid4
 
 from mcp_hcl.live_target import load_staged_bindings
+from mcp_hcl.path_safety import linked
 from mcp_hcl.project import (
     _STAGE_NAME,
     ProjectDocument,
@@ -112,7 +113,7 @@ class StageIssue(Exception):
 
 
 def _unlinked(path: Path) -> bool:
-    return not path.is_symlink() and not getattr(path, "is_junction", lambda: False)()
+    return not linked(path)
 
 
 def _plain_dir(path: Path) -> bool:
@@ -618,17 +619,9 @@ def restage(
             "stage_name must be 1-20 ASCII letters, digits or underscores, starting with a letter"
         )
     source_arg, old_arg = Path(source), Path(from_stage)
-    if (
-        source_arg.is_symlink()
-        or getattr(source_arg, "is_junction", lambda: False)()
-        or not _plain_dir(source_arg)
-    ):
+    if not _plain_dir(source_arg):
         raise RestageError("source must be the current original project directory (unlinked)")
-    if (
-        old_arg.is_symlink()
-        or getattr(old_arg, "is_junction", lambda: False)()
-        or not _plain_dir(old_arg)
-    ):
+    if not _plain_dir(old_arg):
         raise RestageError("--from-stage must be an existing staged project directory (unlinked)")
     source_root = source_arg.resolve()
     old_root = old_arg.resolve()

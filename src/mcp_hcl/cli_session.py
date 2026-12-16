@@ -17,6 +17,7 @@ from mcp_hcl.console import (
     open_console_pipe,
     open_telnet,
 )
+from mcp_hcl.path_safety import linked
 
 PROMPT = re.compile(r"(?:^|\n)(<[^<>\r\n]{1,128}>|\[[^\[\]\r\n]{1,160}\])\s*$")
 PAGER = re.compile(r"(?:----\s*More\s*----|--More--)\s*$", re.I)
@@ -154,14 +155,11 @@ def ensure_user_view(channel):
 class PipeLease:
     def __init__(self, root: Path, pipe: str):
         describe(pipe)
-        if any(
-            path.is_symlink() or getattr(path, "is_junction", lambda: False)()
-            for path in (root, *root.parents)
-        ):
+        if any(linked(path) for path in (root, *root.parents)):
             raise ConsoleError("Pipe lease root cannot contain links", code="invalid_lease_root")
         root.mkdir(parents=True, exist_ok=True)
         path = root / (hashlib.sha256(pipe.casefold().encode()).hexdigest() + ".lock")
-        if path.is_symlink():
+        if linked(path):
             raise ConsoleError("Pipe lease cannot be linked")
         self.fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         try:

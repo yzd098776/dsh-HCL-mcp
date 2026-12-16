@@ -12,9 +12,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-
-def _linked(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+from mcp_hcl.path_safety import linked as _linked
 
 
 def _present(path: Path) -> bool:

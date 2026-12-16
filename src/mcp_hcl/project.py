@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from mcp_hcl.path_safety import linked
+
 
 class ProjectError(ValueError):
     """A project or requested change cannot be staged safely."""
@@ -307,31 +309,17 @@ class ProjectStore:
             shutil.copy2(doc.net_path, temp_project / doc.net_path.name)
             for dirname in ("ConfigDisk", "DeviceConfig"):
                 source = doc.directory / dirname
-                if (
-                    not source.is_dir()
-                    or source.is_symlink()
-                    or getattr(source, "is_junction", lambda: False)()
-                ):
+                if not source.is_dir() or linked(source):
                     raise ProjectError(f"Missing project directory: {dirname}")
-                if any(
-                    path.is_symlink() or getattr(path, "is_junction", lambda: False)()
-                    for path in source.rglob("*")
-                ):
+                if any(linked(path) for path in source.rglob("*")):
                     raise ProjectError(f"Linked files are not accepted in {dirname}")
                 shutil.copytree(source, temp_project / dirname)
             for optional_name in ("SerialFile", "MCPArtifacts"):
                 optional = doc.directory / optional_name
                 if optional.exists():
-                    if (
-                        not optional.is_dir()
-                        or optional.is_symlink()
-                        or getattr(optional, "is_junction", lambda: False)()
-                    ):
+                    if not optional.is_dir() or linked(optional):
                         raise ProjectError(f"Linked or invalid {optional_name} directory")
-                    if any(
-                        path.is_symlink() or getattr(path, "is_junction", lambda: False)()
-                        for path in optional.rglob("*")
-                    ):
+                    if any(linked(path) for path in optional.rglob("*")):
                         raise ProjectError(f"Linked files are not accepted in {optional_name}")
                     shutil.copytree(optional, temp_project / optional_name)
             return temp_root, final_root
