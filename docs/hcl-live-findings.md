@@ -10,7 +10,7 @@ MCP_HCL 自身的合同见 [contract-v2.md](contract-v2.md)，接线方式见
 | --- | --- | --- |
 | `hcl_bridge_status` | `verified` | 回执含两帧原始协议响应，`backend_version=1.0.0&6.0.14` |
 | `hcl_list_projects` | `verified` | 12 个真实工程 |
-| `hcl_list_devices` | `verified` | `E:\HCL\devicecfgs\*.cfg` 与 `deviceInfo.ini` 的 sha256 |
+| `hcl_list_devices` | `verified` | `<HCL 安装根>\devicecfgs\*.cfg` 与 `deviceInfo.ini` 的 sha256 |
 | `hcl_inspect_project` | `ok` | 解析真实 `.net` |
 | `hcl_stage_copy` | `staged` | 12/12 工程成功，含 4~23 台设备 |
 | `hcl_console_exec` | `output_received` | 经 telnet 桥在真机 MSR36-20 上执行 `display version`，746 字节真实回执 |
@@ -95,12 +95,12 @@ display vlan brief -> VLAN ID 1 (VLAN 0001) / VLAN ID 10 (VLAN 0010)
 `hcl_apply_vlan` 等写工具要求目标工程位于 `MCP_HCL_OUTPUT_ROOT` 之内，并带
 `MCPArtifacts/bindings.json` 与 `MCPArtifacts/stage-receipt.json` 两份回执
 （`deployment.py:145-166`），否则报 `Only staged projects may be deployed`。
-直接对 `C:\Users\yzdwxl\HCL\Projects\<name>` 调用会被拒。
+直接对 `<项目根>\<name>`（例如 `%USERPROFILE%\HCL\Projects\<name>`）调用会被拒。
 
 这意味着两条不同的路径：
 
 - **对 GUI 里正在跑的设备下发命令** → 用 `hcl_console_exec`（telnet，逐条命令）。
-- **带备份/回读/回滚的批量配置** → 先 `hcl_stage_copy` 出 staged 工程，再对 staged
+- **带备份/回读/回滚的批量配置** → 先用 `hcl_stage_plan`（或离线 `mcp-hcl-project restage`）生成带绑定的 staged 工程，再对 staged
   工程调用 `hcl_apply_*`。
 
 另外 `hcl_apply_vlan` 的 `ports[].interface` 要写 Comware 全名（`GigabitEthernet0/1`），
@@ -109,8 +109,8 @@ display vlan brief -> VLAN ID 1 (VLAN 0001) / VLAN ID 10 (VLAN 0010)
 ## 完整链路已在真机跑通（备份 → 改配置 → 回读 → 持久化 → 回滚）
 
 用 `Deployment` 自身的代码路径（不是独立探测脚本）对运行中的 `topo1-device1`
-跑完整链路，`session_factory` 注入 telnet 会话。工程是 staged 副本
-`work/staged/chainlive/hcl_909530729855`，`device_id` 钉成 1。
+跑完整链路，`session_factory` 注入 telnet 会话。工程是配置的输出根下的 staged 副本
+`chainlive/hcl_909530729855`，`device_id` 对应原工程的 `1`。
 
 ### 备份（`Deployment.backup`）
 
@@ -154,8 +154,8 @@ restore -> protocol_rollback_verified=true
 `protocol_rollback_verified=true`，且**回滚后 `display current-configuration`
 的 digest 与备份基线逐字节相同**（`5eac8b5b…`），VLAN 100/CHAIN 都已消失。
 
-`work/verify_rollback_fault.py` 可复现这条路径；`work/verify_full_chain.py`
-的 `stage/backup/run/restore` 子命令复现前面三步。
+这条自动回滚路径由 `hcl_live_deploy` 的故障注入回执与测试覆盖；仓库不附带仓库外
+的一次性验证脚本。
 
 ### 注入通道下的 `*_verified` 为什么是 false（已解决，见下节）
 
@@ -183,16 +183,10 @@ restore -> protocol_rollback_verified=true
 `low`（4096）。三条调用的 operation_id 分别是 `958cd76a1d6e4b3492aeb07444e0af40`、
 `97249a78d96544149b8e808fa9966778`、`c538df8d0cbe4692a203977792a0bc4b`。
 
-同一批代码也可以用脚本跑（不依赖 MCP 宿主）：
-
-`work/verify_native_chain.py` 用 `Deployment(store, catalog=HclCatalog(E:/HCL),
-writes_enabled=True)`（**不注入 `session_factory`**）在 `topo1-device1` 上跑：
-
-```
-python work/verify_native_chain.py backup    -> status=verified  backup_verified=true
-python work/verify_native_chain.py restore <backup_id> -> status=verified rollback_verified=true
-python work/verify_native_chain.py fault     -> status=partial  rollback_verified=true  restored=true
-```
+同一批代码也经 MCP 工具直接调用验证，不依赖注入 `session_factory` 的脚本：
+`hcl_backup_config` → `backup_verified=true`、`hcl_restore_config` →
+`rollback_verified=true`，`hcl_live_deploy` 的故障注入轮次 →
+`status=partial`、`rollback_verified=true`、`restored=true`。
 
 `hcl_live_deploy` 的 native 结果（receipt `d47efaf5f327442ea206180e47524e55`）：
 
@@ -223,7 +217,7 @@ baseline 逐字节相同（`ce75447e…`）。
 
 原来的判据要求运行中 VM 以**绝对路径**挂载
 `document.directory / "ConfigDisk" / f"device{device_id}.vdi"`。真实 VM 挂的是
-源工程 `C:\Users\yzdwxl\HCL\Projects\hcl_909530729855\ConfigDisk\device1.vdi`，
+源工程 `<项目根>\hcl_909530729855\ConfigDisk\device1.vdi`，
 staged 副本是另一个路径，所以永远失败：
 
 ```
@@ -263,7 +257,7 @@ channel.session._read_fd)`），而 `TelnetSession` 根本没有 `_read_fd`；�
   `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)` 拿 30001 的唯一监听 PID →
   `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`
   必须是 `SimwareClient.exe` → `ProcessIdToSessionId` 必须等于当前 session →
-  在 `E:\HCL\Log\HCLLog\*.log*` 里必须存在
+ 在 `<HCL 安装根>\Log\HCLLog\*.log*` 里必须存在
   `create_telnet_server success strPipeName:\\.\pipe\<topology>-device<N>,
   telnet_port:<port>` 这一行（把端口和本设备的管道钉在一起，而不是靠 `30000 + N`
   算术）。`verified_scope` 是
@@ -274,7 +268,7 @@ channel.session._read_fd)`），而 `TelnetSession` 根本没有 `_read_fd`；�
 
 ### 顺带发现：Low 完整性令牌会让 VBoxManage 完全不可用
 
-`C:\Users\yzdwxl\.dsh` 带 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`，其下
+DSH 工作区 `%USERPROFILE%\.dsh` 带 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`，其下
 所有可执行文件继承 Low，启动的进程即 Low。Low 令牌下 `VBoxManage showhdinfo` /
 `showvminfo` 报：
 
@@ -304,8 +298,8 @@ bound to this staged project`；重启后新进程 PID 51228 是 `medium`（8192
 
 ## 只读工具的端到端复验（2026-10-21 重启后）
 
-MCP 重启加载新代码（`work/post_restart_checklist.py` 报 `fresh`；判据是进程启动
-时间晚于源码 mtime，PID 每次重启都会变）之后，六个只读工具全部经 **DSH 的 MCP
+MCP 重启加载新代码（判据是进程启动时间晚于源码 mtime，PID 每次重启都会变）之后，
+六个只读工具全部经 **DSH 的 MCP
 工具直接调用**跑了一遍，不再靠脚本。重启后一共复验了两轮（第一轮在
 `chainlive3`，第二轮在 `chainlive5`），两轮结果一致；下表是第二轮的 operation_id：
 
@@ -378,7 +372,7 @@ runtime_binding_unverified: Running VM has no configuration disk bound to this s
 ```
 
 根因不是代码退化，而是绑定依据变了：HCL 在 19:27 重开工程时重建了
-`C:\Users\yzdwxl\HCL\Projects\hcl_909530729855\ConfigDisk\device1.vdi`，它的
+原工程 `<项目根>\hcl_909530729855\ConfigDisk\device1.vdi`，它的
 `uuidLinkage` 从 `32924cf6-d794-480c-b277-470d3099dc77` 变成了
 `a3e3b701-c853-4fad-97f8-fdd7a8c8292b`；而 13:57 做的 staged 副本里还是旧 UUID。
 UUID 分支本来就是这个设计（见"两处断点是怎么修的"），所以重新 stage 一次即可：
@@ -389,19 +383,21 @@ UUID 分支本来就是这个设计（见"两处断点是怎么修的"），所�
 - `hcl_stage_plan` 会把新设备编号分配成 `max(已有 device_id) + 1`（这里是 2），
   要让它代表运行中的 `topo1-device1`，得把 `.net` 里的 `device_id` 和
   `bindings.json` 一起改回 `1`。
-- 上述步骤已固化成 `work/restage_after_reboot.py <new_stage_name>`：复制、跑 plan、
-  把 device_id 钉回 1，最后打印 staged 与 live 的 VDI UUID 及是否一致。stage 名必须
-  是新的——staging 从不覆盖已有目录，重名时脚本直接退出码 2 并提示换名。
-  这个脚本本身也端到端验过两遍（`chainlive4`、`chainlive5`，都 `match: True`），
-  随后对 `work/staged/chainlive4/hcl_909530729855` 调 `hcl_inspect_ports` 仍是
-  `verified` + `native_readback_verified=true`（operation_id
-  `d3b78d35be3c40bdb1bdb776abd0cf80`，14 个接口、3 个 up、同样的
-  `Register-Tunnel0` 异常）。
-- `work/probe_read_tools_telnet.py` 的 stage 参数可省略：缺省取 `work/staged` 下最新
-  且带 `MCPArtifacts/bindings.json` 的副本，因此重 stage 后直接跑它即可。
-- 上述四步（后端在不在、VM 有没有开机、MCP 进程新不新、staged 副本还对不对得上）
-  已固化成 `work/preflight.py`：每次使用前跑一条命令，全过就打印本次该用的
-  `project_path` / `topology` / `device`，不会过就打印该跑哪条修复命令。
+- 手工复制再手改 `device_id` 的做法已废弃（既不重算回执，也会把旧身份凭证当新证据）。
+  现在用仓库自带的离线维护 CLI：`mcp-hcl-project restage --source <当前原工程>
+  --from-stage <旧 stage 工程目录> --stage-name <新名>`。它离线复制当前原工程，
+  按名称、型号和设备顺序/唯一性把旧计划一对一映射到原工程中**实际存在**的
+  `device_id`，然后原子写入新的 `bindings.json` 与 `stage-receipt.json`；不修改原工程、
+  不覆盖已有 stage、不猜编号、不生成旧身份凭证。原计划无法唯一对应时直接拒绝并
+  不发布任何新 stage。
+- 重新 stage 后先用 `mcp-hcl-project preflight --project <当前原工程> --stage <新
+  stage 工程目录>` 做只读静态检查：`static_ready` 表示文件证据（设备表、VDI UUID、
+  计划/命令哈希、新回执与新 bindings）与当前原工程一致；`stale`/`invalid`/`unknown`
+  分别对应过期、矛盾/篡改、缺失，退出码为 1/2/3。该检查只读文件，不启动
+  HCL/VirtualBox/guest、不打开控制台、不连接后端；运行时绑定仍由 MCP 在打开控制台时
+  的 P0 `RuntimeBinding` 重新核验。对 `chainlive4`/`chainlive5` 的重 stage 后复验
+  结果是 `hcl_inspect_ports` 仍为 `verified` + `native_readback_verified=true`
+  （14 个接口、3 个 up、同样的 `Register-Tunnel0` 异常）。
 - 对 staged 副本跑 `VBoxManage showhdinfo` 必然失败
   （`Cannot register the hard disk … because a hard disk … with UUID {…} already
   exists`），这是**预期**：它恰好证明副本和运行中的是同一块盘，UUID 仍可用
@@ -466,9 +462,10 @@ VM 已在跑。此时任何依赖 `.net` 设备段的工具（`hcl_inspect_proje
   "只读工具的端到端复验"）。
 - 重启会换掉 HCL 的配置盘 UUID，staged 副本随之失效：只读/部署工具会报
   `Running VM has no configuration disk bound to this staged project`。这不是代码
-  回归，重跑 `work/restage_after_reboot.py <new_stage_name>`（`hcl_stage_copy` +
-  `hcl_stage_plan` + 把 `device_id` 钉回 1）即可。设备配置也会回到 HCL 保存时的
-  状态，所以任何"上次读到 VLAN 10/30"之类的观测都不能当成现状复述。
+  回归，对当前原工程执行 `mcp-hcl-project restage --source <原工程> --from-stage
+  <旧 stage> --stage-name <新名>` 即可（只从当前原工程读取真实 `device_id`，不手改
+  编号、不复用旧回执）。设备配置也会回到 HCL 保存时的状态，所以任何"上次读到
+  VLAN 10/30"之类的观测都不能当成现状复述。
 - native 证据闭合靠两处改造：staged 副本按 **VDI disk UUID** 绑定运行中 VM 的磁盘
   （不再要求路径相同）；telnet 桥的身份判据换成跨完整性级别的
   "唯一监听 PID + 镜像名 + session + HCL 桥日志里的 pipe 映射"。

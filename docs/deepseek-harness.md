@@ -101,19 +101,19 @@ DSH 用 `@deepseek-ai/dsh-mcp-client` 连接 MCP 服务，工具在模型侧显�
       config:
         serverName: hcl
         transport: stdio
-        command: "C:\\Users\\YOUR_NAME\\.dsh\\work\\MCP_HCL\\.venv\\Scripts\\mcp-hcl.exe"
+        command: "C:\\Users\\YOUR_NAME\\mcp-hcl\\.venv\\Scripts\\mcp-hcl.exe"
         args: []
-        cwd: "C:\\Users\\YOUR_NAME\\.dsh\\work\\MCP_HCL"
+        cwd: "C:\\Users\\YOUR_NAME\\mcp-hcl"
         failOnStartupError: false
         toolCallTimeoutMs: 120000
         env:
           MCP_HCL_INSTALL_ROOT: "E:\\HCL"
           MCP_HCL_PROJECT_ROOTS: "C:\\Users\\YOUR_NAME\\HCL\\Projects"
-          MCP_HCL_OUTPUT_ROOT: "C:\\Users\\YOUR_NAME\\.dsh\\work\\MCP_HCL\\work\\staged"
+          MCP_HCL_OUTPUT_ROOT: "C:\\Users\\YOUR_NAME\\mcp-hcl-data\\staged"
           MCP_HCL_BACKEND_PORT: "16600"
           MCP_HCL_SCHEMA_MODE: "dsh"
           MCP_HCL_PLAN_SCHEMA_DEPTH: "3"
-          MCP_HCL_CONSOLE_LEASE_ROOT: "C:\\Users\\YOUR_NAME\\.dsh\\work\\MCP_HCL\\work\\console-leases"
+          MCP_HCL_CONSOLE_LEASE_ROOT: "C:\\Users\\YOUR_NAME\\mcp-hcl-data\\console-leases"
           MCP_HCL_ALLOW_LIVE_WRITE: "1"
 ```
 
@@ -215,7 +215,7 @@ HCL 正在运行的机器，非离线模拟：
   返回 `1.0.0&6.0.14`，回执里带两帧原始协议响应。
 - `hcl_list_projects` —— 读到 12 个真实工程。
 - `hcl_list_devices` —— 9 个已装模型（F1060、F1090、MSR36-20、PC、S5820V2-54QS-GE、
-  S6850、VPC、VSR-88、AC、AP、Phone），evidence 是 `E:\HCL\devicecfgs\*.cfg` 与
+  S6850、VPC、VSR-88、AC、AP、Phone），evidence 是 `<HCL 安装根>\devicecfgs\*.cfg` 与
   `deviceInfo.ini` 的 sha256。
 - `hcl_inspect_project` —— 解析真实 `.net`，得到工程名、设备与连线。
 - `hcl_stage_copy` —— 12 个真实工程全部 staging 成功（4~23 设备不等）。
@@ -235,17 +235,17 @@ HCL 正在运行的机器，非离线模拟：
   部署侧 `protocol_configuration_verified=true`、
   `protocol_persistence_verified=true`；回滚侧显式回滚与故障注入自动回滚都
   `protocol_rollback_verified=true`，回滚后 `display current-configuration`
-  的 digest 与基线逐字节相同。复现脚本 `work/verify_full_chain.py`、
-  `work/verify_rollback_fault.py`。
+  的 digest 与基线逐字节相同。这一链路由 `hcl_live_deploy` /
+  `hcl_backup_config` / `hcl_restore_config` 及其回执覆盖，仓库外临时脚本不再
+  作为交付依赖。
 - **native 路径同样跑出 `verified`**，而且已经过 DSH 的 MCP 工具端到端确认
   （重启 MCP 让 `icacls /setintegritylevel Medium` 生效后）：
   `hcl_live_deploy` → `native_channels=true`、`configuration_verified=true`、
   `persistence_verified=true`、`verified_scope=running_configuration_readback_only`；
   `hcl_backup_config` → `backup_verified=true`；
   `hcl_restore_config` → `rollback_verified=true`。
-  同一批代码也能用脚本跑（`work/verify_native_chain.py`，不注入
-  `session_factory`），故障注入那一轮 `rollback_verified=true` 且回滚后 digest
-  与基线逐字节相同。
+  `hcl_live_deploy` 自带的故障注入那一轮同样 `rollback_verified=true`，且回滚后
+  digest 与基线逐字节相同。
 - **只读工具也已改走同一条 telnet 桥**，`native_readback_verified=true`：
   `hcl_inspect_ports`（14 个接口）、`hcl_read_vlans`（VLAN 1）、
   `hcl_read_qos`（设备无用户自定义 QoS，空库）都是 `verified`；
@@ -253,10 +253,10 @@ HCL 正在运行的机器，非离线模拟：
   这是它们对"未配置项"的既定语义，不是通道问题。此前它们直接开命名管道，
   在真机上恒报 `pipe_access_denied`。这六个工具在 MCP 重启加载新代码后已逐个
   经 DSH 工具端到端复验（重启后跑了两轮，共十二条 operation_id 与实读结果见
-  [hcl-live-findings.md](hcl-live-findings.md)）；`work/post_restart_checklist.py`
-  可先确认运行中的进程比源码新（MCP 只在进程启动时加载代码，改了源码不重启会
-  继续跑旧实现）。重启还会换掉 HCL 配置盘的 UUID，使旧 staged 副本失效，此时用
-  `work/restage_after_reboot.py` 重新 stage 即可。
+  [hcl-live-findings.md](hcl-live-findings.md)）。MCP 只在进程启动时加载代码，
+  改了源码不重启会继续跑旧实现，因此重启后先确认进程确实加载了新代码。重启还会
+  换掉 HCL 配置盘的 UUID，使旧 staged 副本失效，此时用
+  `mcp-hcl-project restage` 基于当前原工程重新 stage 即可。
 
 仍未验证：
 
@@ -267,21 +267,34 @@ HCL 正在运行的机器，非离线模拟：
 - `connectivity_verified`、`guest_boot_verified`、`full_live_gate_passed` 恒为
   `false`，这是合同写死的：MCP 从不声称验证过 guest 启动或端到端连通性。
 
-### 每次使用前的一条命令
+### 离线检查与重新 stage
+
+重启后旧 staged 副本的配置盘 UUID 会过期，仓库内提供 `mcp-hcl-project`
+（`python -m mcp_hcl.project_cli`）处理这一维护场景，全程只读写本地文件，
+不启动 HCL/VirtualBox/guest，不打开控制台，也不连接后端：
 
 ```powershell
-.venv\Scripts\python.exe work\preflight.py
+# 只读静态检查：比较当前原工程、旧 staged 副本与 MCPArtifacts
+mcp-hcl-project preflight --project C:\Users\me\HCL\Projects\lab --stage D:\mcp-hcl\staged\demo\lab
+
+# 从当前原工程离线复制出新的 staged 副本（不修改原工程与旧 stage）
+mcp-hcl-project restage --source C:\Users\me\HCL\Projects\lab --from-stage D:\mcp-hcl\staged\demo\lab --stage-name demo2
 ```
 
-它按顺序验四件事，任一步不过就打印修复动作并以非零退出码结束：HCL 后端
-`127.0.0.1:16600` 有响应 → 至少一台 HCL VM 在跑 → MCP 进程启动时间晚于最新源码 →
-最新 staged 副本的配置盘 UUID 仍被运行中的 VM 挂载。全过时直接打印本次该用的
-`project_path` / `topology` / `device`（退出码 0）。
+`preflight` 的结果是 `static_ready`（退出码 0）、`stale`（1）、`invalid`（2）或
+`unknown`（3）。它只说明文件证据与当前原工程一致，**不**声称运行中的 VM 或配置盘
+已匹配；真正绑定控制台时仍由 P0 `RuntimeBinding` 核验运行时身份。
+
+`restage` 只从当前原工程读取权威设备表，按名称与型号一对一对齐旧计划的设备，
+并把计划中的 plan id 绑定到原工程里实际存在的 `device_id`；不复制旧 device_id、
+不猜编号、不生成 `max+1`，旧回执与旧 bindings 也不复用为新凭证。新的
+`bindings.json` 与 `stage-receipt.json` 在复制完成后重新计算并原子发布，任何校验
+失败都不留下半成品。重启后原设备配置可能已回到保存时的状态，不要沿用旧观测。
 
 ### 一个部署前提：解释器不能带 Low 强制标签
 
 如果 MCP 服务器是从带 `Mandatory Label\Low Mandatory Level` 的目录（例如
-`C:\Users\yzdwxl\.dsh`）里启动的，`VBoxManage showvminfo/showhdinfo` 的 COM 调用会
+DSH 工作区 `%USERPROFILE%\.dsh`）里启动的，`VBoxManage showvminfo/showhdinfo` 的 COM 调用会
 直接 `E_ACCESSDENIED`，native 部署随之报
 `Running VM has no configuration disk bound to this staged project`。修法是给 venv
 里的可执行文件改标签并**重启** MCP 服务：

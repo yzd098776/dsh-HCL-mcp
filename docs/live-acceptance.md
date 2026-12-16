@@ -2,29 +2,27 @@
 
 ## 软件检查
 
-既有规范化快照的软件回归为 330 项：329 通过、1 符号链接权限跳过；候选受影响专项 177 项：176 通过、1 跳过。完整 SDK 声明 55 工具/6 资源保持，Ruff 和依赖检查通过。结果绑定其 manifest，不能推广到以后变化的代码。
+本仓库的完整离线软件回归通过统一入口执行（强制真实写开关为 0，核对实际导入路径并保存独立回执）：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\check_all.py
+python scripts\check_all.py
 ```
 
-统一入口强制真实写开关为 0，核对实际导入路径并保存独立回执。新代码或未决问题只做受影响测试，复用范围匹配的有效证据，不无理由重跑完整旧回归。类型/Schema、默认门控、模拟来源、身份、幂等、保存/回执失败和原 UUID 恢复均须保持合同。
+当前通过数量与回执位置以本次运行输出为准，不写死在文档中。源码或候选变化时先固定 SHA 与依赖，不能混用旧 editable 工作区；结果绑定其 manifest，不能推广到以后变化的代码。完整 SDK 声明保持 **55 工具 / 6 资源**；类型/Schema、默认门控、模拟来源、身份、幂等、保存/回执失败和原 UUID 恢复均须保持合同。新代码或未决问题只做受影响测试，复用范围匹配的有效证据，不无理由重跑完整旧回归。
 
-源码或候选变化时先固定 SHA 与依赖，不能混用旧 editable 工作区。当前 API 对照增量本机完整 346 项（345 通过、1 跳过），新安装候选 SDK/协议/API 专项 40 项（39 通过、1 跳过）。前一提交 2f7ec0f 的云端 338 项结果及旧候选 143 项结果保留，仅证明当时源码/包范围；新 CI 结果按实际提交核对。
-
-新候选与当前证据定位见 [HANDOFF](../HANDOFF.md)，支持和拒绝范围见 [合同](contract-v2.md)。
+离线维护 CLI 的检查不属于原生验收：`mcp-hcl-project preflight` 只读比较原工程与 staged 副本的文件证据；`mcp-hcl-project restage` 只从当前原工程离线复制新副本并绑定原工程实际 `device_id`。两者都固定 `runtime_verified=false`，不连接或启动 HCL/VirtualBox/guest，不替代 P0 运行时身份绑定和真机结论。新候选与当前证据定位见 [HANDOFF](../HANDOFF.md)，支持和拒绝范围见 [合同](contract-v2.md)。
 
 ## 原生接手前提
 
-已记录一次单设备隔离生命周期成功；旧候选独占 CLI 被后台 MultiCC 保护拒绝，命令未发送，配置/网络未执行。MCPHCLLab 已删除，profile、工程和证据保留。最新现场状态必须只读复核；不能假设旧账号仍存在或自动重建。
+临时测试账号与相关进程已按历史授权清理，不能假设旧账号、旧 SID、旧 VM UUID 仍存在；最新现场状态必须只读复核，不自动重建账号或启动 guest。用户授权的范围仅限当时明确同意的测试，不自动扩展到配置、重启、流量或新的宿主动作。
 
-接手先核对真实 SID/CIM profile、profile/AppData/Temp、Client/Wrapper/VBoxSVC/guest 所有者、监听者、运行时根/注册、原账号资产以及工程可读性。不得覆盖用户环境根、搬入原账号 VM/注册、修改镜像 UUID，或把单独 .net/workingdir 当成运行时隔离。
+接手先核对真实 SID/CIM profile、profile/AppData/Temp、Client/Wrapper/VBoxSVC/guest 所有者、监听者、运行时根/注册、原账号资产以及工程可读性。不得覆盖用户环境根、搬入原账号 VM/注册、修改镜像 UUID，或把单独 `.net`/`workingdir` 当成运行时隔离。
 
-SimwareClient 是已有普通入口，身份可能因 UAC 变化；出现提权/身份变化时停止，不输入管理员凭据，不修改 manifest、BCD、安全功能或二进制，不自动重启。不得终止他人的 PuTTY/MultiCC 或绕过独占保护。
+SimwareClient 是已有普通入口，身份可能因 UAC 变化；出现提权/身份变化时停止，不输入管理员凭据，不修改 manifest、BCD、安全功能或二进制，不自动重启。不得终止他人的 PuTTY/MultiCC 或绕过独占保护。未来账号或宿主动作需对应授权、可审阅身份与回退步骤；账号清理不授权删除 profile、工程、VM、磁盘、日志或证据。
 
 ## 必要执行顺序
 
-1. 固定实际候选与源码，完成相关软件检查和身份/资产只读复核。
+1. 固定实际候选与源码，完成相关软件检查和身份/资产只读复核。若用离线 restage 重建 staged 副本，先运行 `mcp-hcl-project preflight` 和针对性测试；运行时是否已挂载新配置盘仍由 P0 在打开控制台时重新核验。
 2. 复用有效成功生命周期；只有新变化或未决隔离要求才安排新的单设备范围，不重复启动证明同一事实。
 3. 确认实际管道为单实例字节流、保留原生错误并验证执行身份后，仅做必要独占 CLI 回显、完整字节和提示符归因。拒绝、占用、截断、超时保留，不重放或模拟通过。
 4. CLI 与隔离前提满足后，明确相关功能支持范围；先备份并验证恢复入口，再做必要配置及网络验证。失败恢复同一 UUID，分别报告 running、startup、流量与重启。
@@ -39,23 +37,13 @@ SimwareClient 是已有普通入口，身份可能因 UAC 变化；出现提权/
 
 ## 回执与收尾
 
-每组回执记录源码/候选 SHA、环境/执行方、operation_id、具名用例及 Passed/Failed/Unverified/NotImplemented/Skipped、证据路径、修改与恢复、未决项和原资产前后状态。声明/Schema、协议、原生配置、隔离和流量分层；没有证据保持 false/unknown，full_live_gate_passed=false 直至完整门槛实际满足。
+每组回执记录源码/候选 SHA、环境/执行方、operation_id、具名用例及 Passed/Failed/Unverified/NotImplemented/Skipped、证据路径、修改与恢复、未决项和原资产前后状态。声明/Schema、协议、原生配置、隔离和流量分层；没有证据保持 false/unknown，`full_live_gate_passed=false` 直至完整门槛实际满足。
 
 新操作用新目录，保留失败。配置、PSK、截图、原始控制台和恢复备份私有保存，不入 Git/wheel。工程缺失、权限拒绝或观察器期限不能补写为通过。
 
-旧账号的停用/删除已完成，不再次对同名账号执行旧命令。未来账号或宿主动作需对应授权、可审阅身份与回退步骤；账号清理不授权删除 profile、工程、VM、磁盘、日志或证据。
+## 原生 CLI 计划与单次探针
 
-## 当前复现推进
-
-上游固定到 3c7c7a46（62 工具/5 资源）。目标覆盖全部实时控制、原生库存、配置语义、有线闭环、无线、观察、安全审计、模拟/工作区、独立 DHCP Server、API 对应与交付证据，详见 HANDOFF 和 hcl_parity_report 的 reproduction_targets。
-
-当前 CLI 增量已在私有 Windows 管道测试：后台进程存在不直接代表目标占用；连接必须证明只有一个字节流实例。未知或多个实例拒绝，不能以取消独占检查解决兼容。真实 VirtualBox 管道若声明多个/无限实例，需要继续建立可验证的实际消费者归属方案，不降低标准。
-
-最近只读接手复核没有观察到 MCPHCLLab 账号及 Client/Wrapper/MultiCC/guest 进程。真实测试需先准备已审阅的非提权身份、隔离工程和资产基线；不自动重建账号或启动 guest。原生最小验项为实际 GetNamedPipeInfo/服务器 PID/SID/UUID/配置盘归因、占用/未知拒绝、display version 完整回显与提示符。结果绑定新候选 SHA，旧失败保留。
-
-用户已授权临时普通账号进行最基础测试；2026-10-12 最小预检在环境检查被拒绝，账号已回退删除，profile 与失败记录保留，未启动 HCL/guest。当时未记录具体失败字段，不能事后补写根因或通过。真实 CLI 专项保持 Unverified。API 对应软件测试检查全部 62/5 的声明覆盖、源/快照 SHA、实际 SDK Schema、缺入口、参数包装/默认差异及错误/结果未知标志；不执行映射目标，不导入上游注册器，不升级原生验收。
-
-后续先用本次创建回执、已审阅的实际 profile 和观察器 SHA 准备只读启动计划，不能照抄历史 SID。以下命令在原账号 Windows PowerShell 5.1 中执行，PlanOnly 不询问密码或启动子进程：
+真实 CLI 专项在新候选上仍为 Unverified，必须用当前 SID、当次真实 VM UUID 与配置盘绑定重新验证，不能照抄历史回执。先用本次创建回执、已审阅的实际 profile 和观察器 SHA 准备只读启动计划，以下命令在原账号 Windows PowerShell 5.1 中执行，`-PlanOnly` 不询问密码或启动子进程：
 
 ```powershell
 $observerSha = (Get-FileHash scripts\hcl_lab_environment_identity.ps1).Hash.ToLowerInvariant()
@@ -64,20 +52,12 @@ scripts\hcl_lab_observation_launch.ps1 -CreationRecord '本次创建回执.json'
 
 输出包含 14 项检查及明确字段；环境匹配返回 0，拒绝或未知返回 2。通过只表示当前身份及路径字符串匹配，不证明路径无链接、VM 隔离、HCL/guest 或 CLI 可用，也不授权启动。不要用修改 USERPROFILE/AppData/Temp 或降低检查来制造通过。脚本仅选择已知路径/token 字段，不导出完整环境；回执留在本地私有证据目录。
 
-确认计划后，去掉 PlanOnly 才会在原账号进程中读取 SecureString 密码并请求目标账号子进程。目标账号必须已有与创建 SID 匹配的 CIM profile；未初始化时在凭据输入/启动之前拒绝。工作目录固定为该 profile，不能使用 SystemRoot 或回执目录替代；本机跨账号实测发现后者会进入 HOMEDRIVE/HOMEPATH。
+确认计划后，去掉 `-PlanOnly` 才会在原账号进程中读取 SecureString 密码并请求目标账号子进程。目标账号必须已有与创建 SID 匹配的 CIM profile；未初始化时在凭据输入/启动之前拒绝。工作目录固定为该 profile，不能使用 SystemRoot 或回执目录替代；跨账号实测曾发现后者会进入 HOMEDRIVE/HOMEPATH。新账号的执行策略可能拒绝 `-File`，启动器按 SHA 读取同一缓冲区后使用 Command 模式运行固定观察器，不更改执行策略，不使用 ExecutionPolicy Bypass；读取固定系统模块也不改写 PSModulePath。等待超时返回 3，保留该 PID，先观察同一子进程，不能因为观察超时重新创建账号或重放启动。日志区分 `profile_load_requested` 与 `profile_loaded_for_child`，后者不凭启动请求写为 true。
 
-新账号的执行策略可能拒绝 `-File`。启动器按 SHA 读取同一缓冲区后使用 Command 模式运行固定观察器，不更改执行策略，不使用 ExecutionPolicy Bypass。读取固定系统模块也不改写 PSModulePath。等待超时返回 3，保留该 PID，先观察同一子进程；不能因为观察超时重新创建账号或重放启动。日志区分 profile_load_requested 与 profile_loaded_for_child，后者不凭启动请求写为 true。
+历史单次探针记录过真实拒绝回执：`runtime_binding/not_sent`，原因是 HCL 描述文件的 `DmiBoardSerial` 含 XML 1.0 禁止的控制字符。当前候选对这一已观察到的非身份元数据作内存解析兼容，原文件、原始哈希和所有 UUID/存储/管道约束保留；未知控制字符和 DTD/实体仍拒绝。捕获样本的离线重读不等于真实运行绑定或 CLI 通过；历史账号已清理，不能重用旧 SID。
 
-2026-10-18 两次必要只读尝试及回退分别位于 `C:/Users/Public/Documents/MCP_HCL_ReadOnly_20261018/86b79cf7245a49e4b5da269e97cc2422/`、`C:/Users/Public/Documents/MCP_HCL_ReadOnly_20261018/770a2178352a48bc911bba5066c8d347/`。前次在 File 模式被执行策略拒绝；修正后取得 14 字段，其中 13 项匹配、HOME 组合项指向回执工作目录。TEMP/TMP 的 8.3 路径经规范化指向正确 profile，不能按字符串前缀误判。两个新账号均按各自 SID/标记停用删除，profile/证据保留；未启动 HCL/guest，未发送 CLI。该新观察不补写 2026-10-12 的未知字段。
+后续单次 CLI 使用 `scripts/hcl_lab_console_once.py --spec 本次spec.json --output-root 新私有目录`，必须在已经通过环境观察的目标普通账号中运行。spec 只含 `candidate`、`candidate_sha256`、`project_file`（绝对 `.net` 路径）、`topology`、严格整数 `device_id`、`owner_sid` 与 `vm_uuid`，分别取自本次候选和原生观察；不接受额外命令字段。默认不开通真实输入；显式写开关为 1 后也只发送一次 `display version`。候选 SHA/实际导入路径、原生当前用户 VM/配置盘/服务器身份由现有生产绑定器核对，多个辅助 VM 的存在不代替或推翻目标 VM 的精确绑定。
 
-随后初始化新账号 profile 并使用 profile 工作目录，已得到真实 14/14 匹配及退出码 0。启动器现在保留原始进程句柄读取退出码，避免把 Start-Process 的空托管属性当成失败。独立运行目录只复制已有 CPython/标准库并保存逐文件哈希，不复制原账号 site-packages、profile 或环境配置。该运行目录只验证当前最小 console/runtime-binding 导入，不表示完整 SDK 环境安装完成。
+探针每次创建独立目录，校验失败也写明 stage 和 command_outcome；只在完整归因回显/提示符后记录 output_received，原生总门槛仍 false。unexpected 异常不在公开摘要输出原始消息，原始响应仅留私有回执。回执落盘失败必须保留已知命令结果，不能写成未发送或自动重放。该探针的软件用例通过不等于其原生调用已通过。
 
-最小单设备工程已在上述正确身份下启动并正常停止/保存/退出。旧 CLI 临时脚本异常后无完整回执，命令结果 unknown；未重放，配置与流量未运行。原生记录及清理/原账号资产的范围化核对见 HANDOFF。本次关闭后不重复生命周期验收，只在必要 CLI 补测时准备当前 SID、当前 VM UUID 与配置盘绑定。
-
-后续单次 CLI 使用 `scripts/hcl_lab_console_once.py --spec 本次spec.json --output-root 新私有目录`，必须在已经通过环境观察的目标普通账号中运行。spec 只含 candidate、candidate_sha256、project_file（绝对 .net 路径）、topology、严格整数 device_id、owner_sid 与 vm_uuid，分别取自本次候选和原生观察；不接受额外命令字段。默认不开通真实输入；显式写开关为 1 后也只发送一次 display version。候选 SHA/实际导入路径、原生当前用户 VM/配置盘/服务器身份由现有生产绑定器核对，多个辅助 VM 的存在不代替或推翻目标 VM 的精确绑定。
-
-探针每次创建独立目录，校验失败也写明 stage 和 command_outcome；只在完整归因回显/提示符后记录 output_received，原生总门槛仍 false。unexpected 异常不在公开摘要输出原始消息，原始响应仅留私有回执。回执落盘失败必须保留已知命令结果，不能写成未发送或自动重放。该新探针的软件用例通过不等于其原生调用已通过。
-
-新单次探针已在 E 账号取得真实拒绝回执：runtime_binding/not_sent，原因为 HCL 描述文件的 DmiBoardSerial 包含 XML 1.0 禁止的字面 0x03。当前新候选对这一已观察到的非身份元数据作内存解析兼容，原文件、原始哈希和所有 UUID/存储/管道约束保留；未知控制字符和 DTD/实体仍拒绝。捕获样本的离线重读不等于真实运行绑定或 CLI 通过。新旧候选、受影响软件检查及原始拒绝位置见 HANDOFF。
-
-本次 E 账号已正常关闭 HCL/guest 并按新 SID/marker 删除，不能重用旧 SID 继续操作。后续确有必要补测时，探针脚本、spec、Python 和新候选须处于目标普通账号可读且已核对哈希的目录，不引用原账号私有 checkout/venv；重新绑定当次真实 VM UUID。仍不自动扩展到配置、重启或流量测试。
+真实 CLI 兼容仍需证明后台进程存在不直接代表目标占用、连接只有一个字节流实例；未知或多个实例拒绝，不能以取消独占检查解决兼容。真实 VirtualBox 管道若声明多个/无限实例，需要继续建立可验证的实际消费者归属方案，不降低标准。确有必要补测时，探针脚本、spec、Python 和新候选须处于目标普通账号可读且已核对哈希的目录，不引用原账号私有 checkout/venv，并重新绑定当次真实 VM UUID。仍不自动扩展到配置、重启或流量测试。

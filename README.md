@@ -25,8 +25,11 @@ other MCP client over stdio.
 Full surface: **55 tools / 6 resources**, discoverable via `tools/list` and
 `resources/list`. Every tool carries MCP safety annotations (`readOnlyHint`,
 `destructiveHint`, `idempotentHint`, `openWorldHint`) so a client can decide
-what to confirm before calling: 24 read-only, 14 destructive device-mutating,
-17 staging/GUI/other.
+what to confirm before calling: 24 read-only, 15 destructive device-mutating,
+16 staging/GUI/other. `hcl_backup_config` is in the destructive
+device-mutating group: to prove a backup restores, it saves a guest backup file
+and then runs `configuration replace file`, which rewrites the running
+configuration.
 
 ## What it changes in the Harness, and what it does not
 
@@ -92,9 +95,33 @@ hcl_stage_plan     {project_path: "C:\\Users\\me\\HCL\\Projects\\lab",
                     stage_name: "demo", request: {...}, port_map: {...}}
 
 # live: read the running lab through the telnet bridge
-hcl_read_vlans     {project_path: "...\\work\\staged\\demo\\lab", topology: "topo1",
+hcl_read_vlans     {project_path: "D:\\mcp-hcl\\staged\\demo\\lab", topology: "topo1",
                     device: "MSR36-20_1"}
 ```
+
+## Offline maintenance: preflight and restage
+
+After HCL restarts a workspace it may rewrite the configuration disk and give it
+a new VDI UUID, so an older staged copy is stale. The installed
+`mcp-hcl-project` entry point (also `python -m mcp_hcl.project_cli`) handles that
+offline, without starting HCL, VirtualBox or a guest:
+
+```powershell
+# Read-only static check of an existing stage against the current original project.
+mcp-hcl-project preflight --project C:\Users\me\HCL\Projects\lab --stage D:\mcp-hcl\staged\demo\lab
+
+# Copy the *current original project* into a new stage and bind the plan to the
+# real device IDs read from that project. Fails closed if names, models or IDs
+# cannot be matched one-to-one; the original and the old stage are never modified.
+mcp-hcl-project restage --source C:\Users\me\HCL\Projects\lab --from-stage D:\mcp-hcl\staged\demo\lab --stage-name demo2
+```
+
+`preflight` opens only files and reports `static_ready` (exit 0), `stale` (1),
+`invalid` (2) or `unknown` (3); add `--json` for machine output. `restage`
+never guesses, reuses or generates old identity proof, writes fresh receipts
+and bindings, and leaves final runtime verification to the P0 binding when the
+MCP server next opens a console. See [docs/offline-api.md](docs/offline-api.md)
+for the exact guarantees.
 
 ## Safety and permissions
 
@@ -105,6 +132,10 @@ hcl_read_vlans     {project_path: "...\\work\\staged\\demo\\lab", topology: "top
 - **Staged-only deployments**: destructive tools refuse the original HCL
   project and require a stage receipt plus VDI/VM identity binding; every
   operation writes a receipt under the configured output root.
+- **Backup is a device mutation**: `hcl_backup_config` saves a guest backup and
+  runs a restore preflight (`configuration replace file`) that rewrites the
+  running configuration, so its annotation is destructive and it follows the
+  same write gate and staged-project rules as `hcl_restore_config`.
 - **Evidence over claims**: read tools report `native_readback_verified`, and
   the contract keeps `connectivity_verified` / `guest_boot_verified` /
   `full_live_gate_passed` false because the server cannot prove those.
@@ -118,8 +149,9 @@ hcl_read_vlans     {project_path: "...\\work\\staged\\demo\\lab", topology: "top
   empty QoS DB, security audit, health and diff), after a restart and a fresh
   staging round.
 - Boundary documented in [真实 HCL 观测](docs/hcl-live-findings.md): restart
-  invalidates a staged copy's config-disk UUID, so re-run the restage helper;
-  HCL's GUI cannot be automated from a non-elevated process.
+  invalidates a staged copy's config-disk UUID, so use
+  `mcp-hcl-project restage` against the current original project; HCL's GUI
+  cannot be automated from a non-elevated process.
 - Upstream MCP-Packet-Tracer parity is **incomplete** (12 implemented / 47
   planned / 3 unverified). This project does not claim that parity.
 
@@ -142,7 +174,7 @@ policy that permits them.
 | Document | Purpose |
 |---|---|
 | [docs/README.md](docs/README.md) | Documentation index |
-| [docs/offline-api.md](docs/offline-api.md) | Tool groups and call patterns |
+| [docs/offline-api.md](docs/offline-api.md) | Tool groups, call patterns and offline maintenance CLI |
 | [docs/contract-v2.md](docs/contract-v2.md) | Strict argument/result/recovery contract |
 | [docs/deepseek-harness.md](docs/deepseek-harness.md) | Schema projection and Harness registration |
 | [docs/hcl-live-findings.md](docs/hcl-live-findings.md) | Real HCL observations and known issues |

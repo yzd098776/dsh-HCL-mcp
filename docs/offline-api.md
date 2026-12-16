@@ -50,3 +50,35 @@ hcl_stage_plan 在副本中使用实际型号模板与显式 port_map 编译，�
 阶段编辑重新校验绑定计划并生成对应产物，注释清理只移除已知 NOTE 块。GUI 需要 stage receipt、真实身份和工程 caption；原生配置服务还需 UUID/配置盘/管道绑定、备份及恢复预检。正式执行顺序见 [测试指南](live-acceptance.md)。
 
 捕获模型资料可通过 MCP_HCL_PROFILE_ROOT 提供；引用文件哈希再次核对，不证明厂商默认、物理映射或无线命令接受。命令参考读取包内元数据，verify_offline_reference.py 可只读核对安装资料；资料存在与版本手册不等于 guest 行为通过。
+
+## 离线维护 CLI（`mcp-hcl-project`）
+
+MCP 发现面之外另有一个离线维护入口（不注册工具、不改变 55/6 清单），安装后名为 `mcp-hcl-project`，也可用 `python -m mcp_hcl.project_cli`。它只读写本地文件：不启动 HCL、VirtualBox、guest 或 MCP 服务，不打开控制台、不连接后端、不修改原工程。两个子命令都支持 `--json`。
+
+```powershell
+mcp-hcl-project preflight --project <当前原工程> --stage <staged 工程目录> [--json]
+mcp-hcl-project restage --source <当前原工程> --from-stage <旧 stage 工程目录> --stage-name <新名> [--output-root <目录>] [--json]
+```
+
+### preflight（只读静态检查）
+
+比较当前原工程、已有 staged 副本及其 `MCPArtifacts/`，不写任何文件、不产生回执：
+
+| 状态 | 退出码 | 含义 |
+|---|---|---|
+| `static_ready` | 0 | 文件证据与当前原工程一致：VDI UUID、设备 name/model/真实 `device_id`、计划/命令/回执/绑定哈希、P0 绑定检查全部通过 |
+| `stale` | 1 | 配置盘 VDI UUID 已变化，或原工程设备与 staged 绑定不一致（含原工程新增设备） |
+| `invalid` | 2 | 回执/绑定矛盾、被篡改、使用链接，或 P0 `load_staged_bindings` 拒绝 |
+| `unknown` | 3 | 必要文件/目录缺失或不可读（`plan.json`、命令文本、VDI 头等） |
+
+报告固定 `runtime_verified=false`、`verified_scope="offline_static_files_only"`。`static_ready` 只是离线文件结论，不表示运行中的 VM 已挂载该配置盘；MCP 真正绑定控制台时仍由 P0 `RuntimeBinding` 重新核验运行时身份。`preflight` 不检查后端端口、不检查 VM 是否开机、不检查 MCP 进程新旧。
+
+### restage（离线复制当前原工程）
+
+1. 校验旧 stage：通过 P0 `load_staged_bindings` 与自身 artifacts 检查（回执 `runtime_verified` 必须为 false；计划/命令/回执/绑定哈希一致；设备 name/model 与 staged `.net` 一致）。
+2. 读取**当前原工程**的权威设备表；旧计划中的设备必须按唯一 name+model 一一对应到原工程设备，且计划覆盖原工程全部设备，否则拒绝。
+3. 离线复制当前原工程到临时目录并逐字节快照校验，随后生成新绑定/回执；目标输出根不得等于或位于原工程内，已有 stage 名/目录不被覆盖。
+4. 新绑定把 plan id 映射到原工程中**实际存在**的 `device_id`；不复制旧编号、不猜编号、不生成 `max+1`，旧回执/旧绑定/旧 `runtime_verified` 均不作为新凭证。`workingdir` 更新为新 stage；计划与命令文本保持原字节。
+5. 发布前重新核对源工程与旧 stage 未变，先写临时目录再原子改名；任一步失败清理临时目录、不发布半成品。成功后返回新 `project_directory`、`stage_receipt`、`bindings_file`、设备绑定，固定 `runtime_verified=false`、`verified_scope="offline_file_restage_and_current_source_identity_only"`、`full_live_gate_passed=false`。
+
+后续运行时绑定仍由 P0 在 MCP 打开控制台时核验。重启 HCL 工程后原设备配置可能回到保存时的状态，旧观测不能当现状；CLI 不读取或修改设备配置。

@@ -44,6 +44,7 @@ Security = "https://github.com/yzd098776/dsh-HCL-mcp/security/policy"
 [project.scripts]
 mcp-hcl = "mcp_hcl.server:main"
 mcp-hcl-lab = "mcp_hcl.lab_bundle:main"
+mcp-hcl-project = "mcp_hcl.project_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

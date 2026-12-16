@@ -21,12 +21,16 @@ Rules
 ``DEVICE_MUTATING_TOOLS``
     Can change a device's running or saved configuration, its power state, or
     deliver arbitrary CLI: the ``hcl_apply_*`` / ``hcl_remove_*`` services,
-    console delivery, deployment, restore and power control.
+    console delivery, deployment, configuration backup and restore, and power
+    control.  Backing up is destructive in the MCP sense (``destructiveHint``):
+    ``hcl_backup_config`` saves a guest backup file and then runs
+    ``configuration replace file`` to prove the backup restores the running
+    configuration, so it rewrites device state and a client must confirm it.
 ``OTHER_TOOLS``
     Everything between the two: staging a copy, exporting artifacts, saving a
-    staged project, opening/closing the backend session, backing up a
-    configuration, or sending probe traffic.  These write to the isolated output
-    root or to HCL's own files, but they never rewrite a device configuration.
+    staged project, opening/closing the backend session, or sending probe
+    traffic.  These write to the isolated output root or to HCL's own files, but
+    they never rewrite a device configuration.
 """
 
 from __future__ import annotations
@@ -74,6 +78,7 @@ DEVICE_MUTATING_TOOLS = frozenset(
         "hcl_apply_stp",
         "hcl_apply_vlan",
         "hcl_apply_vlan_network",
+        "hcl_backup_config",
         "hcl_console_exec",
         "hcl_device_power",
         "hcl_live_deploy",
@@ -86,7 +91,6 @@ DEVICE_MUTATING_TOOLS = frozenset(
 OTHER_TOOLS = frozenset(
     {
         "hcl_backend_topology",
-        "hcl_backup_config",
         "hcl_export_artifacts",
         "hcl_full_build",
         "hcl_open_project",

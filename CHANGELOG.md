@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Offline maintenance CLI** `mcp-hcl-project` (`preflight` / `restage`): a
+  non-MCP entry point that compares the current original project with a
+  staged copy read-only, or restages a fresh offline copy from the current
+  original project with fresh bindings to the real source `device_id`s. It
+  never rewrites the original project or an existing stage, never reuses old
+  receipts/bindings as credentials, keeps `runtime_verified=false`, and leaves
+  runtime identity binding to the existing P0 `RuntimeBinding` on console
+  attach. See `docs/offline-api.md`.
+
+### Fixed
+
+- Corrected the safety annotation for `hcl_backup_config`: its restore
+  preflight runs `configuration replace file` and rewrites the running
+  configuration, so it is classified as device-mutating/destructive.
+  Counts are now **24 read-only / 15 destructive device-mutating / 16 other**
+  (the 0.5.0 release note recorded 14/17 before this correction).
+- Removed documentation dependencies on untracked scratch scripts and stale
+  dated counts; docs now describe the repository-tracked verification entry
+  points and clearly separate historical live-HCL observations from the
+  offline checks run for this change.
+
 ## [0.5.0] - 2026-10-21
 
 First public release: the packaging, Harness plugin bundle and tool safety
@@ -25,6 +50,8 @@ and the bundle in `dsh/` is installed from the repository checkout.
   `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`
   (24 read-only, 14 destructive device-mutating, 17 other), validated against
   the advertised inventory by `tests/test_mcp_contract.py`.
+  (Superseded by the Unreleased annotation correction: the counts are now
+  24 read-only / 15 destructive device-mutating / 16 other.)
 - **Harness schema projection** (`MCP_HCL_SCHEMA_MODE=dsh`): tools/list is
   projected to the schema keywords the Harness validator accepts (254 KB →
   61 KB, 55/55 accepted), with the unprojected schemas still available from the

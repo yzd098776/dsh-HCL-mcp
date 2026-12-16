@@ -2,9 +2,9 @@
 
 ## 结构与边界
 
-`src/mcp_hcl/` 包含 MCP 注册、严格 DTO、离线工程与各功能服务。`transactions.py` 负责共用交换预算、原子 JSON、历史记录读取和未验证结果；功能模块负责自己的身份、命令差异、回读与恢复。原 `nat_policy` 的助手导入保留兼容别名。
+`src/mcp_hcl/` 包含 MCP 注册、严格 DTO、离线工程与各功能服务。`transactions.py` 负责共用交换预算、原子 JSON、历史记录读取和未验证结果；功能模块负责自己的身份、命令差异、回读与恢复。原 `nat_policy` 的助手导入保留兼容别名。`project_cli.py` 是与 MCP 发现面分离的离线维护入口（`mcp-hcl-project preflight/restage`），不注册工具、不引入 55/6 之外的公开面；它只读文件并写出新 stage，运行时身份仍归 P0 `RuntimeBinding`。
 
-`tests/` 的工具清单独立于生产注册表；模拟依赖不能产生原生验收标志。`scripts/` 放维护入口，`docs/` 放当前合同和具名记录。不得把配置、磁盘、账号凭据或运行时回执加入源码目录。
+`tests/` 的工具清单独立于生产注册表；模拟依赖不能产生原生验收标志。`scripts/` 放维护入口，`docs/` 放当前合同和具名记录。不得把配置、磁盘、账号凭据或运行时回执加入源码目录。`tests/test_project_maintenance.py` 只使用临时目录中的离线 fixture 与模拟数据，验证 preflight 只读、restage 的真实身份映射与拒绝路径、备份注解/文档计数一致。
 
 本次重构保留 55 工具/6 资源的完整 SDK 声明、默认参数、错误码、门控与证据层次；固定上游目标仍为 62/5。`full_live_gate_passed=false` 不能由软件测试提升。
 
