@@ -5,10 +5,15 @@
 # dependency source) is unchanged from commit 64cb36d. Clean installations
 # with these exact pins passed `pip check` on CPython 3.12.10 and Python 3.11.17;
 # the installed console-script stdio smoke passed on both. The pinned
-# CPython 3.12.10 full suite also passed locally when run serially with
-# PSExecutionPolicyPreference=Bypass (546 tests run, 4 skipped); CI applies
-# this file to the 3.11/3.12 Windows-Linux matrix (see offline-stdio-ci.yml)
-# as the authoritative cross-platform run. Refresh a pin only after the full
+# CI matrix applies this file on CPython 3.11/3.12: Windows runs the full suite
+# under the runner's normal PowerShell policy, while Linux runs the explicit
+# POSIX-safe whitelist from scripts/offline_suite.py (see offline-stdio-ci.yml);
+# Windows-only named-pipe, PowerShell and GUI modules are covered by the
+# Windows lanes. The hosted matrix is the authoritative cross-platform run and
+# had not executed when these pins were recorded. Locally, the normal
+# PowerShell policy blocks the repository's signed-script-gated PowerShell
+# modules; screening the Linux whitelist on Windows is not a Linux run and is
+# not a substitute for the hosted Linux lanes. Refresh a pin only after the
 # pinned matrix has passed.
 #
 # Not pinned: pip itself and PEP 517 build-isolation requirements such as

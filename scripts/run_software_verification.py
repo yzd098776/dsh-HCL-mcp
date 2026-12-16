@@ -192,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--receipt-root", required=True)
     parser.add_argument("--package-root")
     parser.add_argument(
+        "--suite",
+        default="unspecified",
+        help="Offline suite selected by check_all.py (windows-full or linux-offline)",
+    )
+    parser.add_argument(
         "--allow-software-script-tests",
         action="store_true",
         help="Allow the reviewed PowerShell parsing/Plan/ValidateOnly test modules",
@@ -231,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         "operation_id": out.name,
         "executor": executor,
         "commit": commit,
+        "suite": args.suite,
         "modules": args.modules,
         "python": sys.version,
         "import_path": mcp_hcl.__file__,

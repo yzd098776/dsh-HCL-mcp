@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -43,6 +45,7 @@ def load_script_module(name: str, filename: str):
 runner = load_script_module("run_software_verification_under_test", "run_software_verification.py")
 stdio_smoke = load_script_module("verify_offline_stdio_under_test", "verify_offline_stdio.py")
 dsh_smoke = load_script_module("verify_dsh_bundle_under_test", "verify_dsh_bundle.py")
+offline_suite = load_script_module("offline_suite", "offline_suite.py")
 
 
 class FakeGit:
@@ -292,6 +295,8 @@ class ConstraintsTests(unittest.TestCase):
             'pip install -c constraints/software-tested.txt -e ".[dev]"',
         ):
             self.assertIn(fragment, self.text)
+        for forbidden in ("PSExecutionPolicyPreference", "Bypass"):
+            self.assertNotIn(forbidden, self.text)
 
 
 class OfflineCiWorkflowTests(unittest.TestCase):
@@ -299,13 +304,51 @@ class OfflineCiWorkflowTests(unittest.TestCase):
         self.workflow = (WORKFLOW_DIR / "offline-stdio-ci.yml").read_text(encoding="utf-8")
         self.pinned, self.fresh = self.workflow.split("\n  fresh-dependencies:\n", 1)
         self.pinned = self.pinned.split("\njobs:\n", 1)[1]
+        self.pinned_matrix = self.pinned.split("\n    steps:\n", 1)[0]
 
     def test_matrix_runs_windows_and_linux_on_311_and_312(self) -> None:
-        self.assertIn("os: [windows-latest, ubuntu-latest]", self.pinned)
-        self.assertIn('python-version: ["3.11", "3.12"]', self.pinned)
+        entries = re.findall(
+            r'- os: (\S+)\n\s+python-version: "([^"]+)"\n\s+suite: (\S+)',
+            self.pinned_matrix,
+        )
+        self.assertEqual(
+            entries,
+            [
+                ("windows-latest", "3.11", "windows-full"),
+                ("windows-latest", "3.12", "windows-full"),
+                ("ubuntu-latest", "3.11", "linux-offline"),
+                ("ubuntu-latest", "3.12", "linux-offline"),
+            ],
+        )
         self.assertIn("fail-fast: false", self.pinned)
         self.assertIn("workflow_dispatch:", self.workflow)
         self.assertIn("pull_request:", self.workflow)
+
+    def test_linux_lanes_use_the_offline_whitelist_and_windows_runs_everything(self) -> None:
+        self.assertIn(
+            "python scripts/check_all.py --suite ${{ matrix.suite }} --receipt-root work/ci-checks",
+            self.pinned,
+        )
+        self.assertIn(
+            "python scripts/check_all.py --suite linux-offline --receipt-root work/ci-checks",
+            self.fresh,
+        )
+        self.assertNotIn("windows-full", self.fresh)
+        for platform, suite in (
+            ("windows-latest", "windows-full"),
+            ("ubuntu-latest", "linux-offline"),
+        ):
+            self.assertIn(f"- os: {platform}\n", self.pinned_matrix)
+            self.assertIn(f"suite: {suite}\n", self.pinned_matrix)
+
+    def test_workflow_does_not_override_the_runner_powershell_policy(self) -> None:
+        for forbidden in (
+            "PSExecutionPolicyPreference",
+            "ExecutionPolicy",
+            "Bypass",
+            "Set-ExecutionPolicy",
+        ):
+            self.assertNotIn(forbidden, self.workflow)
 
     def test_published_actions_are_pinned_to_reviewed_commits(self) -> None:
         for path in sorted(WORKFLOW_DIR.glob("*.yml")):
@@ -342,9 +385,21 @@ class OfflineCiWorkflowTests(unittest.TestCase):
         self.assertIn("python -m pip check", self.fresh)
 
     def test_both_lanes_run_suite_and_installed_stdio_smoke_with_upload(self) -> None:
-        for lane in (self.pinned, self.fresh):
-            with self.subTest(lane=lane.splitlines()[0]):
-                self.assertIn("python scripts/check_all.py --receipt-root work/ci-checks", lane)
+        for name, lane, check_command in (
+            (
+                "pinned",
+                self.pinned,
+                "python scripts/check_all.py --suite ${{ matrix.suite }} "
+                "--receipt-root work/ci-checks",
+            ),
+            (
+                "fresh",
+                self.fresh,
+                "python scripts/check_all.py --suite linux-offline --receipt-root work/ci-checks",
+            ),
+        ):
+            with self.subTest(lane=name):
+                self.assertIn(check_command, lane)
                 self.assertIn(
                     "python scripts/verify_offline_stdio.py --receipt work/stdio-smoke/receipt.json",
                     lane,
@@ -357,6 +412,166 @@ class OfflineCiWorkflowTests(unittest.TestCase):
                 )
                 self.assertIn("work/ci-checks/", lane)
                 self.assertIn("work/stdio-smoke/", lane)
+
+
+class OfflineSuiteSelectionTests(unittest.TestCase):
+    WINDOWS_IMPORTS = frozenset(
+        {
+            "msvcrt",
+            "win32api",
+            "win32con",
+            "win32pipe",
+            "win32file",
+            "win32security",
+            "pywintypes",
+            "_winapi",
+        }
+    )
+    WINDOWS_HOSTILE = {
+        "test_console",
+        "test_console_diagnostics",
+        "test_console_ownership",
+        "test_inspection",
+        "test_050_environment",
+        "test_lab_account_plan",
+        "test_live_gate_script",
+        "test_p0",
+        "test_gui_identity",
+        "test_gui_relay",
+    }
+    REASON_KEYWORDS = {
+        "test_console": ("msvcrt", "WinDLL", "named pipe"),
+        "test_console_diagnostics": ("test_console", "WinDLL"),
+        "test_console_ownership": ("NamedPipeServer", "named pipe"),
+        "test_inspection": ("NamedPipeServer", "named-pipe"),
+        "test_050_environment": ("powershell.exe",),
+        "test_lab_account_plan": ("powershell.exe", "WinDLL"),
+        "test_live_gate_script": ("PowerShell",),
+        "test_p0": ("powershell.exe",),
+        "test_gui_identity": ("msvcrt", "native_windows_required", "WinDLL"),
+        "test_gui_relay": ("GuiProfileLease", "PowerShell"),
+    }
+
+    def setUp(self) -> None:
+        self.modules = sorted(path.stem for path in (REPO_ROOT / "tests").glob("test_*.py"))
+
+    def test_every_module_is_in_exactly_one_explicit_collection(self) -> None:
+        whitelist = list(offline_suite.LINUX_OFFLINE_MODULES)
+        windows_only = offline_suite.WINDOWS_ONLY_MODULES
+        self.assertEqual(whitelist, sorted(whitelist))
+        self.assertEqual(len(whitelist), len(set(whitelist)))
+        self.assertFalse(set(whitelist) & set(windows_only), "collections must be disjoint")
+        self.assertEqual(set(self.modules), set(whitelist) | set(windows_only))
+        for name, reason in windows_only.items():
+            with self.subTest(module=name):
+                self.assertTrue(reason.strip(), f"{name} needs a concrete exclusion reason")
+
+    def test_known_windows_requirements_are_explained_and_excluded(self) -> None:
+        self.assertEqual(set(offline_suite.WINDOWS_ONLY_MODULES), self.WINDOWS_HOSTILE)
+        for name, fragments in self.REASON_KEYWORDS.items():
+            with self.subTest(module=name):
+                self.assertNotIn(name, offline_suite.LINUX_OFFLINE_MODULES)
+                reason = offline_suite.WINDOWS_ONLY_MODULES[name]
+                for fragment in fragments:
+                    self.assertIn(fragment, reason)
+        for name in (
+            "test_040_console",
+            "test_050_evidence",
+            "test_artifact_verification",
+            "test_ci_evidence",
+            "test_mcp_contract",
+            "test_path_safety",
+            "test_project_maintenance",
+        ):
+            with self.subTest(module=name):
+                self.assertIn(name, offline_suite.LINUX_OFFLINE_MODULES)
+
+    def test_whitelisted_modules_have_no_top_level_windows_only_imports(self) -> None:
+        for name in offline_suite.LINUX_OFFLINE_MODULES:
+            tree = ast.parse((REPO_ROOT / "tests" / f"{name}.py").read_text(encoding="utf-8"))
+            roots: set[str] = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    roots.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    roots.add((node.module or "").split(".")[0])
+            with self.subTest(module=name):
+                self.assertFalse(
+                    roots & self.WINDOWS_IMPORTS,
+                    f"{name} imports Windows-only modules at import time: "
+                    f"{sorted(roots & self.WINDOWS_IMPORTS)}",
+                )
+
+    def test_selection_honours_explicit_suites_and_host_platform(self) -> None:
+        linux = offline_suite.select_modules(self.modules, suite="linux-offline", system="Linux")
+        self.assertEqual(linux, sorted(offline_suite.LINUX_OFFLINE_MODULES))
+        self.assertTrue(set(linux).isdisjoint(offline_suite.WINDOWS_ONLY_MODULES))
+        windows = offline_suite.select_modules(self.modules, suite="windows-full", system="Windows")
+        self.assertEqual(windows, self.modules)
+        self.assertEqual(offline_suite.resolve_suite("auto", "Windows"), "windows-full")
+        self.assertEqual(offline_suite.resolve_suite("auto", "Linux"), "linux-offline")
+        with self.assertRaisesRegex(ValueError, "requires Linux"):
+            offline_suite.select_modules(self.modules, suite="linux-offline", system="Windows")
+        with self.assertRaisesRegex(ValueError, "requires Windows"):
+            offline_suite.select_modules(self.modules, suite="windows-full", system="Linux")
+        with self.assertRaisesRegex(ValueError, "no offline test suite"):
+            offline_suite.resolve_suite("auto", "Darwin")
+        with self.assertRaisesRegex(ValueError, "unknown offline suite"):
+            offline_suite.resolve_suite("everything", "Linux")
+
+    def test_new_or_missing_modules_fail_loudly_instead_of_changing_scope(self) -> None:
+        surprise = [*self.modules, "test_surprise"]
+        for suite, system in (("linux-offline", "Linux"), ("windows-full", "Windows")):
+            with (
+                self.subTest(suite=suite),
+                self.assertRaisesRegex(ValueError, "unclassified test modules.*test_surprise"),
+            ):
+                offline_suite.select_modules(surprise, suite=suite, system=system)
+        missing = [name for name in self.modules if name != "test_ci_evidence"]
+        with self.assertRaisesRegex(ValueError, "missing from tests/.*test_ci_evidence"):
+            offline_suite.select_modules(missing, suite="linux-offline", system="Linux")
+
+    def test_check_all_forwards_the_explicit_suite_and_whitelist(self) -> None:
+        check_all = load_script_module("check_all_under_test", "check_all.py")
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for argv, system, suite, expected in (
+                (
+                    ["check_all.py", "--suite", "linux-offline", "--receipt-root", temporary],
+                    "Linux",
+                    "linux-offline",
+                    sorted(offline_suite.LINUX_OFFLINE_MODULES),
+                ),
+                (
+                    ["check_all.py", "--suite", "auto", "--receipt-root", temporary],
+                    "Windows",
+                    "windows-full",
+                    self.modules,
+                ),
+            ):
+                calls.clear()
+                with (
+                    self.subTest(system=system, suite=suite),
+                    mock.patch.object(check_all.platform, "system", return_value=system),
+                    mock.patch.object(check_all.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(sys, "argv", argv),
+                ):
+                    self.assertEqual(check_all.main(), 0)
+                runner_command = calls[-1]
+                self.assertEqual(runner_command[0], sys.executable)
+                self.assertEqual(
+                    runner_command[runner_command.index("--suite") + 1],
+                    suite,
+                )
+                self.assertEqual(
+                    runner_command[runner_command.index("--allow-software-script-tests") + 1 :],
+                    expected,
+                )
 
 
 class StdioContractEvaluationTests(unittest.TestCase):
