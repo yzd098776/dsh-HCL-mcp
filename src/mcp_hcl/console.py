@@ -160,10 +160,6 @@ def set_pipe_nonblocking(descriptor: int) -> None:
     _winapi.SetNamedPipeHandleState(handle, _PIPE_READMODE_BYTE | _PIPE_NOWAIT, None, None)
 
 
-def _pipe_would_block(exc: OSError) -> bool:
-    return _pipe_nowait_fallback() and exc.errno in {errno.EINVAL, errno.ENOSPC}
-
-
 def read_pipe_nonblocking(descriptor: int, size: int = 65536) -> bytes | None:
     """Read buffered pipe bytes without waiting.
 
@@ -175,19 +171,29 @@ def read_pipe_nonblocking(descriptor: int, size: int = 65536) -> bytes | None:
     except BlockingIOError:
         return None
     except OSError as exc:
-        if _pipe_would_block(exc):
+        # PIPE_NOWAIT reports an empty read as EINVAL; a closed peer is EOF.
+        if _pipe_nowait_fallback() and exc.errno == errno.EINVAL:
             return None
         raise
 
 
 def write_pipe_nonblocking(descriptor: int, payload: bytes) -> int:
+    """Write what the pipe buffer accepts; raise BlockingIOError when full.
+
+    With PIPE_NOWAIT a full buffer is ENOSPC, while a closed peer is EINVAL.
+    The latter is a broken pipe and must not be retried as would-block.
+    """
     try:
         return os.write(descriptor, payload)
     except OSError as exc:
         if isinstance(exc, BlockingIOError):
             raise
-        if _pipe_would_block(exc):
-            raise BlockingIOError(errno.EAGAIN, "pipe write buffer is full") from exc
+        # A closed peer is EINVAL on Windows (3.12's non-blocking mode too).
+        if os.name == "nt" and exc.errno == errno.EINVAL:
+            raise BrokenPipeError(errno.EPIPE, "pipe is broken") from exc
+        if _pipe_nowait_fallback():
+            if exc.errno == errno.ENOSPC:
+                raise BlockingIOError(errno.EAGAIN, "pipe write buffer is full") from exc
         raise
 
 

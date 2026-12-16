@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import errno
 import msvcrt
 import os
 import socket
@@ -519,6 +520,44 @@ class PipeNonblockingHelperTests(unittest.TestCase):
                     os.close(descriptor)
                 except OSError:
                     pass
+
+    def test_closed_descriptors_raise_bad_descriptor(self) -> None:
+        read_fd, write_fd = os.pipe()
+        set_pipe_nonblocking(read_fd)
+        set_pipe_nonblocking(write_fd)
+        os.close(read_fd)
+        os.close(write_fd)
+        with self.assertRaises(OSError) as read_error:
+            read_pipe_nonblocking(read_fd, 8)
+        self.assertEqual(read_error.exception.errno, errno.EBADF)
+        with self.assertRaises(OSError) as write_error:
+            write_pipe_nonblocking(write_fd, b"x")
+        self.assertEqual(write_error.exception.errno, errno.EBADF)
+
+    def test_write_after_peer_closes_is_a_broken_pipe(self) -> None:
+        read_fd, write_fd = os.pipe()
+        set_pipe_nonblocking(read_fd)
+        set_pipe_nonblocking(write_fd)
+        os.close(read_fd)
+        try:
+            with self.assertRaises(BrokenPipeError):
+                write_pipe_nonblocking(write_fd, b"x")
+        finally:
+            os.close(write_fd)
+
+    def test_console_session_reports_a_closed_peer_as_pipe_broken(self) -> None:
+        peer_read, client_write = os.pipe()
+        client_read, peer_write = os.pipe()
+        set_pipe_nonblocking(client_write)
+        session = ConsoleSession(client_read, client_write)
+        try:
+            os.close(peer_read)
+            with self.assertRaises(ConsoleError) as caught:
+                session.send_raw(b"display version\r")
+        finally:
+            session.close()
+            os.close(peer_write)
+        self.assertEqual(caught.exception.code, "pipe_broken")
 
 
 class TelnetBridgeTests(unittest.TestCase):
