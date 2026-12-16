@@ -10,11 +10,11 @@ checkout can import:
   on ``sys.path``;
 * every installed package file matches the reviewed source manifest byte for
   byte, including the packaged data files;
-* ``importlib.metadata`` reports the expected version and console entry points
-  and ``pip check`` is clean;
+* ``importlib.metadata`` reports the expected version and console entry points,
+  ``pip check`` is clean and every direct dependency lives inside the venv;
 * a real MCP stdio server started from the installed console script performs
   the initialize handshake, lists the 55-tool/6-resource contract, completes
-  one offline planning call and refuses a live write while
+  one offline planning call and refuses representative live writes while
   ``MCP_HCL_ALLOW_LIVE_WRITE`` is unset.
 
 No HCL installation, device or network peer is contacted: the catalog is built
@@ -40,6 +40,41 @@ REQUIRED_CONSOLE_SCRIPTS = {
     "mcp-hcl": "mcp_hcl.server:main",
     "mcp-hcl-lab": "mcp_hcl.lab_bundle:main",
 }
+#: Representative state-changing verbs that must refuse to run by default.
+REQUIRED_WRITE_GATE_CALLS = {
+    "hcl_backend_topology": {
+        "action": "open",
+        "topology": "probe",
+        "working_directory": "probe-workspace",
+    },
+    "hcl_device_power": {"device": 1},
+    "hcl_console_exec": {"command": "display version", "device": 1},
+}
+#: Every check a passing probe must record exactly once and as ``True``.
+REQUIRED_CHECKS: tuple[str, ...] = (
+    "running_inside_virtual_environment",
+    "import_path_inside_venv",
+    "import_path_not_from_source_tree",
+    "source_tree_not_on_sys_path",
+    "distribution_version_matches_manifest",
+    "module_version_matches_manifest",
+    "console_entry_points_present",
+    "console_scripts_installed",
+    "installed_package_matches_source_manifest",
+    "pip_check_clean",
+    "declared_dependencies_installed",
+    "dependencies_snapshot_recorded",
+    "venv_does_not_inherit_system_site_packages",
+    "direct_dependencies_inside_venv",
+    "stdio_contract",
+    "stdio_initialize",
+    "stdio_tool_contract",
+    "stdio_resource_contract",
+    "stdio_capabilities_resource",
+    "stdio_offline_planning_call",
+    "stdio_default_write_gate_refused",
+    "required_checks_complete",
+)
 SYNTHETIC_DEVICE_CONFIG = (
     " version 7.1.064\n"
     "interface GigabitEthernet0/0\n"
@@ -102,6 +137,19 @@ def clean_environment() -> dict[str, str]:
     environment["PYTHONNOUSERSITE"] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
     return environment
+
+
+def venv_configuration(prefix: Path) -> dict[str, str]:
+    """Read ``pyvenv.cfg`` so the receipt proves how the venv was created."""
+    configuration: dict[str, str] = {}
+    config_path = prefix / "pyvenv.cfg"
+    if not config_path.is_file():
+        return configuration
+    for line in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            configuration[key.strip()] = value.strip()
+    return configuration
 
 
 def synthetic_installation(root: Path) -> None:
@@ -177,18 +225,32 @@ async def stdio_contract(workspace: Path, command: Path) -> dict[str, Any]:
                 session.read_resource("hcl://capabilities"), timeout=CALL_TIMEOUT_SECONDS
             )
             capabilities = json.loads(capabilities_resource.contents[0].text)
+            backend_capabilities = parse_tool_result(
+                await asyncio.wait_for(
+                    session.call_tool("hcl_backend_capabilities", {}),
+                    timeout=CALL_TIMEOUT_SECONDS,
+                )
+            )
             planned = parse_tool_result(
                 await asyncio.wait_for(
                     session.call_tool("hcl_plan_topology", {"request": {}}),
                     timeout=CALL_TIMEOUT_SECONDS,
                 )
             )
-            refusal = parse_tool_result(
-                await asyncio.wait_for(
-                    session.call_tool("hcl_backend_topology", {"action": "close"}),
-                    timeout=CALL_TIMEOUT_SECONDS,
+            write_gate: dict[str, dict[str, Any]] = {}
+            for tool_name, arguments in REQUIRED_WRITE_GATE_CALLS.items():
+                refusal = parse_tool_result(
+                    await asyncio.wait_for(
+                        session.call_tool(tool_name, arguments),
+                        timeout=CALL_TIMEOUT_SECONDS,
+                    )
                 )
-            )
+                write_gate[tool_name] = {
+                    "status": refusal.get("status"),
+                    "codes": [row.get("code") for row in refusal.get("errors") or []],
+                    "runtime_verified": refusal.get("runtime_verified"),
+                    "full_live_gate_passed": refusal.get("full_live_gate_passed"),
+                }
     return {
         "command": str(command),
         "server_info": {
@@ -198,17 +260,17 @@ async def stdio_contract(workspace: Path, command: Path) -> dict[str, Any]:
         "tool_names": sorted(tool.name for tool in listed_tools.tools),
         "resource_uris": sorted(str(resource.uri) for resource in listed_resources.resources),
         "capabilities": capabilities,
+        "backend_capabilities": {
+            "write_verbs_enabled": backend_capabilities.get("write_verbs_enabled"),
+            "console_exec_enabled": backend_capabilities.get("console_exec_enabled"),
+            "full_live_gate_passed": backend_capabilities.get("full_live_gate_passed"),
+        },
         "offline_plan": {
             "valid": planned.get("valid"),
             "status": planned.get("status"),
             "device_count": len((planned.get("plan") or {}).get("devices") or []),
         },
-        "write_gate": {
-            "status": refusal.get("status"),
-            "codes": [row.get("code") for row in refusal.get("errors") or []],
-            "runtime_verified": refusal.get("runtime_verified"),
-            "full_live_gate_passed": refusal.get("full_live_gate_passed"),
-        },
+        "write_gate": write_gate,
     }
 
 
@@ -266,6 +328,17 @@ def collect_checks(
         "source_tree_not_on_sys_path",
         not sys_path_hits,
         entries=sys_path_hits,
+    )
+
+    configuration = venv_configuration(prefix)
+    include_system_site_packages = configuration.get("include-system-site-packages")
+    result["pyvenv_cfg"] = configuration
+    result["pyvenv_include_system_site_packages"] = include_system_site_packages
+    check(
+        checks,
+        "venv_does_not_inherit_system_site_packages",
+        include_system_site_packages == "false",
+        include_system_site_packages=include_system_site_packages,
     )
 
     distribution = importlib.metadata.distribution("mcp-hcl")
@@ -361,17 +434,31 @@ def collect_checks(
     )
 
     direct_dependencies = {}
+    dependency_roots = {}
     for name in expectations["direct_dependencies"]:
         try:
             direct_dependencies[name] = importlib.metadata.version(name)
+            dependency_roots[name] = str(importlib.metadata.distribution(name).locate_file(""))
         except importlib.metadata.PackageNotFoundError:
             direct_dependencies[name] = None
+            dependency_roots[name] = None
     result["direct_dependencies"] = direct_dependencies
+    result["dependency_roots"] = dependency_roots
     check(
         checks,
         "declared_dependencies_installed",
         all(version is not None for version in direct_dependencies.values()),
         dependencies=direct_dependencies,
+    )
+    roots_inside_venv = bool(dependency_roots) and all(
+        root is not None and Path(root).resolve().is_relative_to(prefix)
+        for root in dependency_roots.values()
+    )
+    check(
+        checks,
+        "direct_dependencies_inside_venv",
+        roots_inside_venv,
+        dependency_roots=dependency_roots,
     )
     installed = []
     for distribution_row in importlib.metadata.distributions():
@@ -392,6 +479,7 @@ def collect_checks(
         check(checks, "stdio_contract", False, error=result["stdio_error"])
         return
     result["stdio"] = contract
+    check(checks, "stdio_contract", True)
     server_info = contract["server_info"]
     check(
         checks,
@@ -419,13 +507,19 @@ def collect_checks(
         actual=contract["resource_uris"],
     )
     capabilities = contract["capabilities"]
+    backend_capabilities = contract["backend_capabilities"]
     check(
         checks,
         "stdio_capabilities_resource",
         capabilities.get("version") == expected_version
-        and capabilities.get("live_gate", {}).get("full_live_gate_passed") is False,
+        and capabilities.get("live_gate", {}).get("full_live_gate_passed") is False
+        and backend_capabilities.get("write_verbs_enabled") is False
+        and backend_capabilities.get("console_exec_enabled") is False
+        and backend_capabilities.get("full_live_gate_passed") is False,
         version=capabilities.get("version"),
         live_gate=capabilities.get("live_gate"),
+        write_verbs_enabled=backend_capabilities.get("write_verbs_enabled"),
+        console_exec_enabled=backend_capabilities.get("console_exec_enabled"),
     )
     offline_plan = contract["offline_plan"]
     check(
@@ -435,13 +529,35 @@ def collect_checks(
         offline_plan=offline_plan,
     )
     write_gate = contract["write_gate"]
+    refused = {
+        tool_name: row
+        for tool_name, row in write_gate.items()
+        if row.get("status") == "rejected"
+        and "writes_disabled" in (row.get("codes") or [])
+        and row.get("full_live_gate_passed") is False
+    }
     check(
         checks,
         "stdio_default_write_gate_refused",
-        write_gate["status"] == "rejected"
-        and "writes_disabled" in write_gate["codes"]
-        and write_gate["full_live_gate_passed"] is False,
+        set(write_gate) == set(REQUIRED_WRITE_GATE_CALLS) and len(refused) == len(write_gate),
         write_gate=write_gate,
+    )
+
+
+def finish_checks(checks: list[dict[str, Any]], result: dict[str, Any]) -> None:
+    """Record completeness of the required check set as the final check."""
+    names = [row["name"] for row in checks]
+    required = set(REQUIRED_CHECKS) - {"required_checks_complete"}
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    missing = sorted(required - set(names))
+    result["required_checks_missing"] = missing
+    result["required_checks_duplicate"] = duplicates
+    check(
+        checks,
+        "required_checks_complete",
+        not missing and not duplicates,
+        missing_required=missing,
+        duplicate_checks=duplicates,
     )
 
 
@@ -456,15 +572,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         collect_checks(result, checks, expectations)
     except Exception as error:  # noqa: BLE001 - any crash is a failed verification
-        check(
-            checks,
-            "probe_completed",
-            False,
-            error=f"{type(error).__name__}: {error}",
-        )
         result["error"] = f"{type(error).__name__}: {error}"
+    finish_checks(checks, result)
     result["checks"] = checks
-    result["passed"] = bool(checks) and all(row["passed"] for row in checks)
+    result["passed"] = all(row["passed"] for row in checks)
     result["full_live_gate_passed"] = False
     args.result.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     print(

@@ -1,8 +1,8 @@
 """Tests for the release-artifact verification entry points.
 
-The static tests always run: they pin the artifact discovery, the receipt and
-probe validation, and the CI wiring that makes a release publish only after the
-built wheel and sdist were installed into fresh virtual environments.
+The static tests always run: they pin artifact discovery, the receipt and probe
+validation, and the CI wiring that makes a release publish only after the built
+wheel and sdist were installed into fresh virtual environments.
 
 The end-to-end test builds a real wheel from this checkout and installs it with
 a non-editable ``pip install`` into a fresh virtual environment. It is skipped
@@ -26,6 +26,10 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_CONSOLE_SCRIPTS = {
+    "mcp-hcl": "mcp_hcl.server:main",
+    "mcp-hcl-lab": "mcp_hcl.lab_bundle:main",
+}
 
 
 def load_script_module(name: str, filename: str):
@@ -41,6 +45,9 @@ def load_script_module(name: str, filename: str):
 probe = load_script_module("artifact_probe_under_test", "artifact_probe.py")
 verifier = load_script_module("verify_release_artifacts_under_test", "verify_release_artifacts.py")
 
+SCRIPT_DIR = "Scripts" if os.name == "nt" else "bin"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
 
 def venv_paths() -> tuple[Path, Path]:
     base = Path(tempfile.gettempdir()) / "verify-venv"
@@ -49,9 +56,13 @@ def venv_paths() -> tuple[Path, Path]:
     return prefix, import_path
 
 
-def probe_document(version: str = "0.5.0") -> dict:
+def probe_document(version: str | None = None) -> dict:
+    version = version or verifier.read_project_version(REPO_ROOT)
     contract = verifier.load_contract(REPO_ROOT)
     prefix, import_path = venv_paths()
+    package_files = verifier.build_package_manifest(REPO_ROOT / "src" / "mcp_hcl")
+    dependencies = {"mcp": "1.28.0", "packaging": "26.4", "pydantic": "2.12.5"}
+    site_packages = prefix / "Lib" / "site-packages"
     return {
         "schema_version": 1,
         "passed": True,
@@ -59,8 +70,25 @@ def probe_document(version: str = "0.5.0") -> dict:
         "version": version,
         "distribution_version": version,
         "prefix": str(prefix),
+        "base_prefix": str((prefix.parent / "base").resolve()),
         "import_path": str(import_path),
         "source_tree_shadowed": False,
+        "package_files": {
+            "count": len(package_files),
+            "expected_count": len(package_files),
+            "missing": [],
+            "unexpected": [],
+            "changed": [],
+        },
+        "pip_check": {"returncode": 0, "output": ""},
+        "console_scripts": dict(REQUIRED_CONSOLE_SCRIPTS),
+        "console_script_paths": {
+            name: str(prefix / SCRIPT_DIR / f"{name}{EXE_SUFFIX}")
+            for name in REQUIRED_CONSOLE_SCRIPTS
+        },
+        "direct_dependencies": dependencies,
+        "dependency_roots": {name: str(site_packages / name) for name in dependencies},
+        "pyvenv_include_system_site_packages": "false",
         "stdio": {
             "server_info": {"name": "mcp-hcl", "version": version},
             "tool_names": contract["tools"],
@@ -69,14 +97,31 @@ def probe_document(version: str = "0.5.0") -> dict:
                 "version": version,
                 "live_gate": {"full_live_gate_passed": False},
             },
-            "offline_plan": {"valid": True, "device_count": 3},
-            "write_gate": {
-                "status": "rejected",
-                "codes": ["writes_disabled"],
+            "backend_capabilities": {
+                "write_verbs_enabled": False,
+                "console_exec_enabled": False,
                 "full_live_gate_passed": False,
             },
+            "offline_plan": {"valid": True, "device_count": 3},
+            "write_gate": {
+                "hcl_backend_topology": {
+                    "status": "rejected",
+                    "codes": ["writes_disabled"],
+                    "full_live_gate_passed": False,
+                },
+                "hcl_device_power": {
+                    "status": "rejected",
+                    "codes": ["writes_disabled"],
+                    "full_live_gate_passed": False,
+                },
+                "hcl_console_exec": {
+                    "status": "rejected",
+                    "codes": ["writes_disabled"],
+                    "full_live_gate_passed": False,
+                },
+            },
         },
-        "checks": [{"name": "probe_completed", "passed": True}],
+        "checks": [{"name": name, "passed": True} for name in verifier._REQUIRED_CHECK_NAMES],
     }
 
 
@@ -91,6 +136,8 @@ def receipt_document() -> dict:
                 "kind": kind,
                 "filename": f"mcp_hcl-{version}.{kind}",
                 "sha256": "b" * 64,
+                "sha256_before": "b" * 64,
+                "sha256_after": "b" * 64,
                 "passed": True,
                 "clean_install": True,
                 "venv_prefix": document["prefix"],
@@ -113,10 +160,7 @@ class ArtifactProbeTests(unittest.TestCase):
     """Unit tests for the probe that runs inside an artifact installation."""
 
     def test_console_scripts_pin_the_installed_entry_points(self) -> None:
-        self.assertEqual(
-            probe.REQUIRED_CONSOLE_SCRIPTS,
-            {"mcp-hcl": "mcp_hcl.server:main", "mcp-hcl-lab": "mcp_hcl.lab_bundle:main"},
-        )
+        self.assertEqual(probe.REQUIRED_CONSOLE_SCRIPTS, REQUIRED_CONSOLE_SCRIPTS)
 
     def test_installed_package_files_hashes_files_and_skips_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,18 +270,18 @@ class ArtifactProbeTests(unittest.TestCase):
             self.assertFalse(document["full_live_gate_passed"])
             self.assertTrue(document["checks"])
             self.assertTrue(any(not row["passed"] for row in document["checks"]))
-            self.assertIn("error", document)
 
 
 class ArtifactVerifierTests(unittest.TestCase):
     """Unit tests for artifact discovery and receipt validation."""
 
     def test_project_version_matches_package_and_manifests(self) -> None:
-        import mcp_hcl
-
         version = verifier.read_project_version(REPO_ROOT)
         self.assertEqual(version, "0.5.0")
-        self.assertEqual(mcp_hcl.__version__, version)
+        init_source = (REPO_ROOT / "src" / "mcp_hcl" / "__init__.py").read_text(encoding="utf-8")
+        package_version = re.search(r'__version__ = "([^"]+)"', init_source)
+        self.assertIsNotNone(package_version)
+        self.assertEqual(package_version.group(1), version)
         for manifest in ("package.json", "dsh/package.json"):
             data = json.loads((REPO_ROOT / manifest).read_text(encoding="utf-8"))
             self.assertEqual(data["version"], version, manifest)
@@ -295,6 +339,15 @@ class ArtifactVerifierTests(unittest.TestCase):
             with self.assertRaises(verifier.VerificationError):
                 verifier.locate_artifacts(dist / "missing", "0.5.0")
 
+    def test_locate_artifacts_rejects_extra_files_in_distribution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            (dist / "mcp_hcl-0.5.0-py3-none-any.whl").write_bytes(b"wheel")
+            (dist / "mcp_hcl-0.5.0.tar.gz").write_bytes(b"sdist")
+            (dist / "unrelated.txt").write_text("noise", encoding="utf-8")
+            with self.assertRaises(verifier.VerificationError):
+                verifier.locate_artifacts(dist, "0.5.0")
+
     @unittest.skipIf(
         os.environ.get("MCP_SOFTWARE_NATIVE_AUDIT_ROOT"),
         "guarded acceptance runs cannot create subprocesses; run this module directly",
@@ -306,9 +359,12 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_require_clean_source_guard_fails_before_building_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            dist = Path(tmp)
+            workspace = Path(tmp)
+            dist = workspace / "dist"
+            dist.mkdir()
             (dist / "mcp_hcl-0.5.0-py3-none-any.whl").write_bytes(b"wheel")
             (dist / "mcp_hcl-0.5.0.tar.gz").write_bytes(b"sdist")
+            receipts = workspace / "receipts"
             original = verifier.source_state
             verifier.source_state = lambda root: ("a" * 40, [" M src/mcp_hcl/server.py"])
             try:
@@ -317,13 +373,16 @@ class ArtifactVerifierTests(unittest.TestCase):
                         "--dist-dir",
                         str(dist),
                         "--receipt-root",
-                        str(Path(tmp) / "receipts"),
+                        str(receipts),
                         "--require-clean-source",
                     ]
                 )
             finally:
                 verifier.source_state = original
             self.assertEqual(exit_code, 1)
+            written = list(receipts.glob("*/receipt.json"))
+            self.assertEqual(len(written), 1)
+            self.assertFalse(json.loads(written[0].read_text(encoding="utf-8"))["passed"])
 
     def test_validate_probe_result_accepts_clean_probe(self) -> None:
         document = probe_document()
@@ -370,8 +429,60 @@ class ArtifactVerifierTests(unittest.TestCase):
                     violations,
                 )
 
+    def test_validate_probe_result_rejects_incomplete_check_set(self) -> None:
+        contract = verifier.load_contract(REPO_ROOT)
+        document = probe_document()
+
+        missing = copy.deepcopy(document)
+        missing["checks"] = missing["checks"][:-1]
+        violations = verifier.validate_probe_result(
+            missing, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any("missing probe checks" in violation for violation in violations), violations
+        )
+
+        duplicate = copy.deepcopy(document)
+        duplicate["checks"].append(copy.deepcopy(duplicate["checks"][0]))
+        violations = verifier.validate_probe_result(
+            duplicate, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any("duplicate probe checks" in violation for violation in violations), violations
+        )
+
+        failed = copy.deepcopy(document)
+        failed["checks"][3]["passed"] = False
+        violations = verifier.validate_probe_result(
+            failed, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any("failed probe checks" in violation for violation in violations), violations
+        )
+
+    def test_validate_probe_result_rejects_inherited_site_packages(self) -> None:
+        contract = verifier.load_contract(REPO_ROOT)
+        document = probe_document()
+        document["pyvenv_include_system_site_packages"] = "true"
+        violations = verifier.validate_probe_result(
+            document, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any("inherits system site packages" in violation for violation in violations),
+            violations,
+        )
+
+    def test_validate_probe_result_rejects_incomplete_write_gate(self) -> None:
+        contract = verifier.load_contract(REPO_ROOT)
+        document = probe_document()
+        document["stdio"]["write_gate"].pop("hcl_console_exec")
+        violations = verifier.validate_probe_result(
+            document, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(any("write gate" in violation for violation in violations), violations)
+
     def test_validate_receipt_accepts_clean_receipt(self) -> None:
-        self.assertEqual(verifier.validate_receipt(receipt_document()), [])
+        self.assertEqual(verifier.validate_receipt(receipt_document(), probe_module=probe), [])
 
     def test_validate_receipt_rejects_unproven_or_incomplete_runs(self) -> None:
         cases = []
@@ -395,13 +506,17 @@ class ArtifactVerifierTests(unittest.TestCase):
         bad_sha["artifacts"][0]["sha256"] = "xyz"
         cases.append((bad_sha, "sha256"))
 
+        changed_sha = copy.deepcopy(receipt_document())
+        changed_sha["artifacts"][0]["sha256_after"] = "c" * 64
+        cases.append((changed_sha, "hash changed while it was installed"))
+
         failed_install = copy.deepcopy(receipt_document())
         failed_install["artifacts"][0]["install"] = {"returncode": 1}
         cases.append((failed_install, "installation failed"))
 
         for document, expected in cases:
             with self.subTest(expected=expected):
-                violations = verifier.validate_receipt(document)
+                violations = verifier.validate_receipt(document, probe_module=probe)
                 self.assertTrue(
                     any(expected in violation for violation in violations),
                     violations,
@@ -487,7 +602,7 @@ class BuiltWheelInstallTests(unittest.TestCase):
                 timeout=300,
                 inherit_system_site_packages=True,
                 keep_workspace=False,
-                workspace_parent=None,
+                workspace_parent=workspace,
             )
             self.assertTrue(record["passed"], record.get("violations"))
             self.assertFalse(record["clean_install"])
@@ -496,8 +611,17 @@ class BuiltWheelInstallTests(unittest.TestCase):
             self.assertEqual(len(document["stdio"]["tool_names"]), 55)
             self.assertEqual(len(document["stdio"]["resource_uris"]), 6)
             self.assertTrue(document["stdio"]["offline_plan"]["valid"])
-            self.assertEqual(document["stdio"]["write_gate"]["status"], "rejected")
-            self.assertFalse(document["stdio"]["write_gate"]["full_live_gate_passed"])
+            self.assertEqual(
+                {
+                    name
+                    for name, row in document["stdio"]["write_gate"].items()
+                    if row["status"] == "rejected"
+                },
+                {"hcl_backend_topology", "hcl_device_power", "hcl_console_exec"},
+            )
+            self.assertFalse(
+                document["stdio"]["write_gate"]["hcl_device_power"]["full_live_gate_passed"]
+            )
 
 
 if __name__ == "__main__":

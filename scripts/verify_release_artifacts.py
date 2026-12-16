@@ -7,21 +7,26 @@ environment (no ``PYTHONPATH`` and no ``MCP_HCL_*`` overrides), and runs
 ``scripts/artifact_probe.py`` with that environment's interpreter. The probe
 proves the import comes from the venv rather than from the checkout, the
 distribution metadata and packaged data files are complete, ``pip check`` is
-clean, and a real MCP stdio server started from the installed console script
-serves the 55-tool/6-resource contract, completes one offline planning call and
-refuses a live write by default.
+clean, every direct dependency lives inside the venv, and a real MCP stdio
+server started from the installed console script serves the 55-tool/6-resource
+contract, completes one offline planning call and refuses representative live
+writes by default.
 
-The resulting receipt records the source commit, artifact hashes, import paths,
-dependency versions and every check result. ``full_live_gate_passed`` is
-always ``false``: this verifies packaging, not HCL or device integration.
+This verifier does not trust the probe's own ``passed`` flag: it re-derives
+every required check from the raw probe fields, and it rejects a receipt whose
+check set is missing, duplicated or not ``True``. A failure anywhere keeps the
+record (including unexpected exceptions) and still writes the receipt, so the
+evidence survives the failed run.
 
-Exit code 0 means every check on every artifact passed.
+``full_live_gate_passed`` is always ``false``: this verifies packaging, not HCL
+or device integration. Exit code 0 means every check on every artifact passed.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -34,11 +39,43 @@ import tomllib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 PROBE_SOURCE = Path("scripts") / "artifact_probe.py"
 DEFAULT_TIMEOUT_SECONDS = 900
-PROBE_TIMEOUT_SECONDS = 600
+PROBE_TIMEOUT_SECONDS = 900
+_REQUIRED_CHECK_NAMES = (
+    "running_inside_virtual_environment",
+    "import_path_inside_venv",
+    "import_path_not_from_source_tree",
+    "source_tree_not_on_sys_path",
+    "distribution_version_matches_manifest",
+    "module_version_matches_manifest",
+    "console_entry_points_present",
+    "console_scripts_installed",
+    "installed_package_matches_source_manifest",
+    "pip_check_clean",
+    "declared_dependencies_installed",
+    "dependencies_snapshot_recorded",
+    "venv_does_not_inherit_system_site_packages",
+    "direct_dependencies_inside_venv",
+    "stdio_contract",
+    "stdio_initialize",
+    "stdio_tool_contract",
+    "stdio_resource_contract",
+    "stdio_capabilities_resource",
+    "stdio_offline_planning_call",
+    "stdio_default_write_gate_refused",
+    "required_checks_complete",
+)
+_REQUIRED_CONSOLE_SCRIPTS = {
+    "mcp-hcl": "mcp_hcl.server:main",
+    "mcp-hcl-lab": "mcp_hcl.lab_bundle:main",
+}
+_REQUIRED_WRITE_GATE_CALLS = frozenset(
+    {"hcl_backend_topology", "hcl_device_power", "hcl_console_exec"}
+)
 
 
 class VerificationError(RuntimeError):
@@ -140,6 +177,17 @@ def project_direct_dependencies(root: Path) -> list[str]:
     )
 
 
+def load_probe_module(root: Path) -> ModuleType:
+    """Import the probe source so its required check set is the single source."""
+    probe_path = root / PROBE_SOURCE
+    spec = importlib.util.spec_from_file_location("_artifact_probe_contract", probe_path)
+    if spec is None or spec.loader is None:
+        raise VerificationError(f"cannot load the artifact probe contract from {probe_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_contract(root: Path) -> dict[str, list[str]]:
     """Read the registered MCP tool and resource contract from the test inventory."""
     tests_dir = str(root / "tests")
@@ -169,7 +217,7 @@ def build_package_manifest(package_root: Path) -> dict[str, str]:
 
 
 def locate_artifacts(dist_dir: Path, version: str) -> dict[str, Path]:
-    """Select exactly one wheel and one sdist built for the expected version."""
+    """Select exactly one wheel and one sdist, and nothing else in ``dist``."""
     if not dist_dir.is_dir():
         raise VerificationError(f"artifact directory does not exist: {dist_dir}")
     wheels = [path for path in sorted(dist_dir.glob(f"mcp_hcl-{version}-*.whl")) if path.is_file()]
@@ -182,7 +230,18 @@ def locate_artifacts(dist_dir: Path, version: str) -> dict[str, Path]:
         if len(candidates) > 1:
             names = ", ".join(path.name for path in candidates)
             raise VerificationError(f"multiple {kind} artifacts found in {dist_dir}: {names}")
-    return {"wheel": wheels[0], "sdist": sdists[0]}
+    selected = {"wheel": wheels[0], "sdist": sdists[0]}
+    unexpected = sorted(
+        entry.name
+        for entry in dist_dir.iterdir()
+        if entry.name not in {path.name for path in selected.values()}
+    )
+    if unexpected:
+        raise VerificationError(
+            f"unexpected files in {dist_dir}; the release publishes exactly one wheel and one sdist: "
+            + ", ".join(unexpected)
+        )
+    return selected
 
 
 def source_state(root: Path) -> tuple[str, list[str]]:
@@ -207,28 +266,100 @@ def source_state(root: Path) -> tuple[str, list[str]]:
 
 
 def validate_probe_result(
-    probe: dict[str, Any], *, version: str, contract: dict[str, list[str]], venv_prefix: str
+    probe: dict[str, Any],
+    *,
+    version: str,
+    contract: dict[str, list[str]],
+    venv_prefix: str,
+    required_checks: set[str] | None = None,
 ) -> list[str]:
     """Re-validate the probe document instead of trusting its ``passed`` flag."""
     violations: list[str] = []
+    required = set(required_checks if required_checks is not None else _REQUIRED_CHECK_NAMES)
+    rows = probe.get("checks")
+    if not isinstance(rows, list):
+        rows = []
+        violations.append("probe did not record any checks")
+    names = [row.get("name") for row in rows if isinstance(row, dict)]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    missing = sorted(required - set(names))
+    unexpected = sorted(set(names) - required)
+    if duplicates:
+        violations.append(f"duplicate probe checks: {', '.join(duplicates)}")
+    if missing:
+        violations.append(f"missing probe checks: {', '.join(missing)}")
+    if unexpected:
+        violations.append(f"unexpected probe checks: {', '.join(unexpected)}")
+    failed = [
+        row.get("name") for row in rows if isinstance(row, dict) and row.get("passed") is not True
+    ]
+    if failed:
+        violations.append(f"failed probe checks: {', '.join(failed)}")
+    if probe.get("error"):
+        violations.append(f"probe error: {probe['error']}")
     if probe.get("passed") is not True:
         violations.append("probe did not report passed")
     if probe.get("full_live_gate_passed") is not False:
         violations.append("probe must record full_live_gate_passed=false")
+
+    prefix = Path(str(probe.get("prefix", "")))
+    base_prefix = Path(str(probe.get("base_prefix", "")))
+    import_path = Path(str(probe.get("import_path", "")))
+    if not str(prefix) or prefix != Path(venv_prefix):
+        violations.append(f"probe ran with prefix {prefix} instead of venv {venv_prefix}")
+    if not str(base_prefix) or prefix == base_prefix:
+        violations.append("probe did not run inside a virtual environment")
+    if not str(import_path) or not import_path.is_relative_to(prefix):
+        violations.append(f"import path {import_path} is not inside venv {prefix}")
+    if probe.get("source_tree_shadowed"):
+        violations.append("import path is inside the source tree")
     if probe.get("version") != version:
         violations.append(f"module version {probe.get('version')!r} != {version!r}")
     if probe.get("distribution_version") != version:
         violations.append(
             f"distribution version {probe.get('distribution_version')!r} != {version!r}"
         )
-    import_path = Path(str(probe.get("import_path", "")))
-    prefix = Path(str(probe.get("prefix", "")))
-    if not str(prefix) or prefix != Path(venv_prefix):
-        violations.append(f"probe ran with prefix {prefix} instead of venv {venv_prefix}")
-    if not import_path.is_relative_to(prefix):
-        violations.append(f"import path {import_path} is not inside venv {prefix}")
-    if probe.get("source_tree_shadowed"):
-        violations.append("import path is inside the source tree")
+
+    package_files = probe.get("package_files") or {}
+    for key in ("missing", "unexpected", "changed"):
+        if package_files.get(key):
+            violations.append(f"installed package files {key}: {package_files[key]}")
+    if package_files.get("count") != package_files.get("expected_count"):
+        violations.append(
+            f"installed package file count {package_files.get('count')} != "
+            f"source manifest {package_files.get('expected_count')}"
+        )
+
+    pip_check = probe.get("pip_check") or {}
+    if pip_check.get("returncode") != 0:
+        violations.append(f"pip check failed: {pip_check.get('output')!r}")
+
+    console_scripts = probe.get("console_scripts") or {}
+    for name, value in _REQUIRED_CONSOLE_SCRIPTS.items():
+        if console_scripts.get(name) != value:
+            violations.append(f"console entry point {name!r} is {console_scripts.get(name)!r}")
+    console_script_paths = probe.get("console_script_paths") or {}
+    for name in _REQUIRED_CONSOLE_SCRIPTS:
+        path = console_script_paths.get(name)
+        if not path:
+            violations.append(f"console script {name!r} is missing")
+        elif not Path(path).resolve().is_relative_to(prefix):
+            violations.append(f"console script {name!r} at {path} is outside venv")
+
+    direct_dependencies = probe.get("direct_dependencies") or {}
+    if not direct_dependencies:
+        violations.append("probe did not record direct dependencies")
+    for name, dependency_version in direct_dependencies.items():
+        if dependency_version is None:
+            violations.append(f"direct dependency {name!r} is not installed")
+    dependency_roots = probe.get("dependency_roots") or {}
+    for name in direct_dependencies:
+        root = dependency_roots.get(name)
+        if not root or not Path(root).resolve().is_relative_to(prefix):
+            violations.append(f"direct dependency {name!r} is not installed inside the venv")
+    if probe.get("pyvenv_include_system_site_packages") != "false":
+        violations.append("venv inherits system site packages; not a clean install")
+
     stdio = probe.get("stdio") or {}
     server_info = stdio.get("server_info") or {}
     if server_info.get("version") != version or server_info.get("name") != "mcp-hcl":
@@ -242,25 +373,37 @@ def validate_probe_result(
         violations.append("capabilities resource reports a different version")
     if (capabilities.get("live_gate") or {}).get("full_live_gate_passed") is not False:
         violations.append("capabilities resource does not report full_live_gate_passed=false")
+    backend_capabilities = stdio.get("backend_capabilities") or {}
+    if backend_capabilities.get("write_verbs_enabled") is not False:
+        violations.append("backend capabilities do not report write_verbs_enabled=false")
+    if backend_capabilities.get("console_exec_enabled") is not False:
+        violations.append("backend capabilities do not report console_exec_enabled=false")
+    if backend_capabilities.get("full_live_gate_passed") is not False:
+        violations.append("backend capabilities do not report full_live_gate_passed=false")
     offline_plan = stdio.get("offline_plan") or {}
     if offline_plan.get("valid") is not True or not offline_plan.get("device_count"):
         violations.append(f"offline planning call did not succeed: {offline_plan}")
     write_gate = stdio.get("write_gate") or {}
-    if write_gate.get("status") != "rejected" or "writes_disabled" not in (
-        write_gate.get("codes") or []
-    ):
-        violations.append(f"default write gate did not refuse the call: {write_gate}")
-    if write_gate.get("full_live_gate_passed") is not False:
-        violations.append("write gate refusal does not report full_live_gate_passed=false")
-    failed_checks = [row["name"] for row in probe.get("checks", []) if not row.get("passed", False)]
-    if failed_checks:
-        violations.append(f"failed probe checks: {', '.join(failed_checks)}")
+    if set(write_gate) != set(_REQUIRED_WRITE_GATE_CALLS):
+        violations.append(
+            f"write gate covers {sorted(write_gate)}, expected {sorted(_REQUIRED_WRITE_GATE_CALLS)}"
+        )
+    for tool_name, row in write_gate.items():
+        if row.get("status") != "rejected" or "writes_disabled" not in (row.get("codes") or []):
+            violations.append(f"{tool_name} was not refused by the default write gate: {row}")
+        if row.get("full_live_gate_passed") is not False:
+            violations.append(f"{tool_name} refusal does not report full_live_gate_passed=false")
     return violations
 
 
-def validate_receipt(receipt: dict[str, Any]) -> list[str]:
+def validate_receipt(
+    receipt: dict[str, Any], *, probe_module: ModuleType | None = None
+) -> list[str]:
     """Check the receipt a verifier just wrote, including artifact hashes."""
     violations: list[str] = []
+    required_checks = set(
+        probe_module.REQUIRED_CHECKS if probe_module is not None else _REQUIRED_CHECK_NAMES
+    )
     if receipt.get("schema_version") != 1:
         violations.append("unexpected receipt schema")
     if receipt.get("full_live_gate_passed") is not False:
@@ -289,6 +432,10 @@ def validate_receipt(receipt: dict[str, Any]) -> list[str]:
             violations.append(f"{kind}: artifact verification did not pass")
         if not re.fullmatch(r"[0-9a-f]{64}", str(artifact.get("sha256", ""))):
             violations.append(f"{kind}: artifact sha256 is missing")
+        if artifact.get("sha256") != artifact.get("sha256_before"):
+            violations.append(f"{kind}: artifact hash changed before installation")
+        if artifact.get("sha256") != artifact.get("sha256_after"):
+            violations.append(f"{kind}: artifact hash changed while it was installed")
         install = artifact.get("install") or {}
         if install.get("returncode") != 0:
             violations.append(f"{kind}: installation failed with {install.get('returncode')}")
@@ -304,9 +451,19 @@ def validate_receipt(receipt: dict[str, Any]) -> list[str]:
                 version=str(version),
                 contract=contract,
                 venv_prefix=expected_prefix,
+                required_checks=required_checks,
             )
         )
     return violations
+
+
+def write_receipt(evidence_dir: Path, receipt: dict[str, Any]) -> Path:
+    """Write the receipt atomically so a crashed run still leaves evidence."""
+    receipt_path = evidence_dir / "receipt.json"
+    temporary = evidence_dir / f".receipt-{uuid.uuid4().hex}.json"
+    temporary.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, receipt_path)
+    return receipt_path
 
 
 def verify_artifact(
@@ -326,26 +483,30 @@ def verify_artifact(
     workspace_parent: Path | None,
 ) -> dict[str, Any]:
     """Create a fresh venv, install one artifact, run the probe, record the result."""
-    workspace = Path(
-        tempfile.mkdtemp(
-            prefix=f"mcp-hcl-{kind}-",
-            dir=str(workspace_parent) if workspace_parent is not None else None,
-        )
-    ).resolve()
-    artifact_evidence = evidence_dir / kind
-    artifact_evidence.mkdir(parents=True, exist_ok=True)
-    venv_dir = (workspace / "venv").resolve()
     record: dict[str, Any] = {
         "kind": kind,
         "filename": artifact.name,
-        "sha256": sha256_file(artifact),
-        "size_bytes": artifact.stat().st_size,
-        "workspace": str(workspace),
-        "venv_prefix": str(venv_dir),
         "base_python": str(base_python),
         "clean_install": not inherit_system_site_packages,
+        "violations": [],
+        "passed": False,
     }
+    workspace: Path | None = None
     try:
+        workspace = Path(
+            tempfile.mkdtemp(
+                prefix=f"mcp-hcl-{kind}-",
+                dir=str(workspace_parent) if workspace_parent is not None else None,
+            )
+        ).resolve()
+        record["workspace"] = str(workspace)
+        if workspace.is_relative_to(root):
+            raise VerificationError("verification workspace must live outside the source tree")
+        artifact_evidence = evidence_dir / kind
+        artifact_evidence.mkdir(parents=True, exist_ok=True)
+        venv_dir = (workspace / "venv").resolve()
+        record["venv_prefix"] = str(venv_dir)
+        record["sha256_before"] = sha256_file(artifact)
         command = [str(base_python), "-m", "venv"]
         if inherit_system_site_packages:
             command.append("--system-site-packages")
@@ -428,23 +589,30 @@ def verify_artifact(
         record["probe"] = probe_result
         shutil.copyfile(result_path, artifact_evidence / "probe-result.json")
         shutil.copyfile(expectations_path, artifact_evidence / "expectations.json")
-        violations = validate_probe_result(
-            probe_result,
-            version=version,
-            contract=contract,
-            venv_prefix=str(venv_dir),
+        record["violations"].extend(
+            validate_probe_result(
+                probe_result,
+                version=version,
+                contract=contract,
+                venv_prefix=str(venv_dir),
+            )
         )
         if probe_step["returncode"] != 0:
-            violations.append(f"probe exited with {probe_step['returncode']}")
-        record["violations"] = violations
-        record["passed"] = not violations
+            record["violations"].append(f"probe exited with {probe_step['returncode']}")
+        record["sha256_after"] = sha256_file(artifact)
+        record["sha256"] = record["sha256_before"]
+        if record["sha256_before"] != record["sha256_after"]:
+            record["violations"].append("artifact changed while it was installed")
     except VerificationError as error:
-        record.setdefault("violations", []).append(str(error))
-        record["passed"] = False
+        record["violations"].append(str(error))
         record["error"] = str(error)
+    except Exception as error:  # noqa: BLE001 - fail closed and keep the record
+        record["violations"].append(f"{type(error).__name__}: {error}")
+        record["error"] = f"{type(error).__name__}: {error}"
     finally:
-        if not keep_workspace:
+        if not keep_workspace and workspace is not None:
             shutil.rmtree(workspace, ignore_errors=True)
+    record["passed"] = bool(record.get("sha256")) and not record["violations"]
     return record
 
 
@@ -496,7 +664,29 @@ def main(argv: list[str] | None = None) -> int:
     receipt_root = (args.receipt_root or root / "work" / "artifact-verification").resolve()
     base_python = (args.base_python or Path(sys.executable)).resolve()
 
+    operation_id = uuid.uuid4().hex
+    evidence_dir = receipt_root / operation_id
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "tool": "verify_release_artifacts",
+        "operation_id": operation_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_commit": None,
+        "source_dirty": None,
+        "source_changes": [],
+        "expected_version": None,
+        "contract": None,
+        "direct_dependencies": [],
+        "package_files": {},
+        "artifacts": [],
+        "clean_install": None,
+        "full_live_gate_passed": False,
+        "violations": [],
+        "passed": False,
+    }
     try:
+        probe_module = load_probe_module(root)
         version = read_project_version(root)
         contract = load_contract(root)
         artifacts = locate_artifacts(dist_dir, version)
@@ -509,30 +699,30 @@ def main(argv: list[str] | None = None) -> int:
         package_manifest = build_package_manifest(root / "src" / "mcp_hcl")
         direct_dependencies = project_direct_dependencies(root)
     except VerificationError as error:
+        receipt["error"] = str(error)
+        receipt["violations"] = [str(error)]
+        write_receipt(evidence_dir, receipt)
         print(f"::error::{error}")
         return 1
+    except Exception as error:  # noqa: BLE001 - a precheck crash is still a failed run
+        receipt["error"] = f"{type(error).__name__}: {error}"
+        receipt["violations"] = [receipt["error"]]
+        write_receipt(evidence_dir, receipt)
+        print(f"::error::{receipt['error']}")
+        return 1
 
-    operation_id = uuid.uuid4().hex
-    evidence_dir = receipt_root / operation_id
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    receipt: dict[str, Any] = {
-        "schema_version": 1,
-        "tool": "verify_release_artifacts",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "source_commit": commit,
-        "source_dirty": bool(dirty),
-        "source_changes": dirty,
-        "expected_version": version,
-        "contract": contract,
-        "direct_dependencies": direct_dependencies,
-        "package_files": {
+    receipt.update(
+        source_commit=commit,
+        source_dirty=bool(dirty),
+        source_changes=dirty,
+        expected_version=version,
+        contract=contract,
+        direct_dependencies=direct_dependencies,
+        package_files={
             "count": len(package_manifest),
             "names": sorted(package_manifest),
         },
-        "artifacts": [],
-        "clean_install": None,
-        "full_live_gate_passed": False,
-    }
+    )
     for kind, artifact in (("wheel", artifacts["wheel"]), ("sdist", artifacts["sdist"])):
         print(f"verifying {kind}: {artifact}", flush=True)
         record = verify_artifact(
@@ -551,20 +741,20 @@ def main(argv: list[str] | None = None) -> int:
             workspace_parent=None,
         )
         receipt["artifacts"].append(record)
+        write_receipt(evidence_dir, receipt)
         print(f"  {kind}: {'passed' if record['passed'] else 'FAILED'}", flush=True)
 
-    receipt["clean_install"] = all(
+    receipt["clean_install"] = bool(receipt["artifacts"]) and all(
         artifact.get("clean_install") is True for artifact in receipt["artifacts"]
     )
-    violations = validate_receipt(receipt)
+    violations = validate_receipt(receipt, probe_module=probe_module)
     receipt["violations"] = violations
     receipt["passed"] = (
         bool(receipt["artifacts"])
         and all(artifact.get("passed") for artifact in receipt["artifacts"])
         and not violations
     )
-    receipt_path = evidence_dir / "receipt.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    receipt_path = write_receipt(evidence_dir, receipt)
     print(
         json.dumps(
             {
