@@ -6,17 +6,19 @@ environment outside the source tree, installs the artifact with a clean
 environment (no ``PYTHONPATH`` and no ``MCP_HCL_*`` overrides), and runs
 ``scripts/artifact_probe.py`` with that environment's interpreter. The probe
 proves the import comes from the venv rather than from the checkout, the
-distribution metadata and packaged data files are complete, ``pip check`` is
-clean, every direct dependency lives inside the venv, and a real MCP stdio
-server started from the installed console script serves the 55-tool/6-resource
-contract, completes one offline planning call and refuses representative live
-writes by default.
+distribution metadata and packaged data files are complete, every console
+script including ``mcp-hcl-project`` is installed and answers its ``--help``
+(plain and per subcommand), ``pip check`` is clean, every direct dependency
+lives inside the venv, and a real MCP stdio server started from the installed
+console script serves the 55-tool/6-resource contract, completes one offline
+planning call and refuses representative live writes by default.
 
 This verifier does not trust the probe's own ``passed`` flag: it re-derives
-every required check from the raw probe fields, and it rejects a receipt whose
-check set is missing, duplicated or not ``True``. A failure anywhere keeps the
-record (including unexpected exceptions) and still writes the receipt, so the
-evidence survives the failed run.
+every required check and every raw field from the probe, and it fails closed
+when a required key is absent instead of letting ``None == None`` pass. It also
+rejects a receipt whose check set is missing, duplicated or not ``True``. A
+failure anywhere keeps the record (including unexpected exceptions) and still
+writes the receipt, so the evidence survives the failed run.
 
 ``full_live_gate_passed`` is always ``false``: this verifies packaging, not HCL
 or device integration. Exit code 0 means every check on every artifact passed.
@@ -54,6 +56,7 @@ _REQUIRED_CHECK_NAMES = (
     "module_version_matches_manifest",
     "console_entry_points_present",
     "console_scripts_installed",
+    "console_script_help_smoke",
     "installed_package_matches_source_manifest",
     "pip_check_clean",
     "declared_dependencies_installed",
@@ -72,10 +75,99 @@ _REQUIRED_CHECK_NAMES = (
 _REQUIRED_CONSOLE_SCRIPTS = {
     "mcp-hcl": "mcp_hcl.server:main",
     "mcp-hcl-lab": "mcp_hcl.lab_bundle:main",
+    "mcp-hcl-project": "mcp_hcl.project_cli:main",
+}
+_REQUIRED_CONSOLE_SCRIPT_HELP = {
+    "mcp-hcl-project": ((), ("preflight",), ("restage",)),
 }
 _REQUIRED_WRITE_GATE_CALLS = frozenset(
     {"hcl_backend_topology", "hcl_device_power", "hcl_console_exec"}
 )
+#: Fields the probe must emit; a missing key cannot be compared into a pass.
+_REQUIRED_PROBE_KEYS = (
+    "python",
+    "executable",
+    "prefix",
+    "base_prefix",
+    "import_path",
+    "package_root",
+    "version",
+    "distribution_version",
+    "pyvenv_include_system_site_packages",
+    "source_tree_shadowed",
+    "distribution",
+    "console_scripts",
+    "console_script_paths",
+    "console_script_help",
+    "package_files",
+    "pip_check",
+    "direct_dependencies",
+    "dependency_roots",
+    "installed_distributions",
+    "stdio",
+    "checks",
+    "full_live_gate_passed",
+)
+_REQUIRED_PROBE_MAPPING_KEYS = {
+    "distribution": ("name", "version", "requires_python", "requires"),
+    "package_files": ("count", "expected_count", "missing", "unexpected", "changed"),
+    "pip_check": ("returncode", "output"),
+    "stdio": (
+        "server_info",
+        "tool_names",
+        "resource_uris",
+        "capabilities",
+        "backend_capabilities",
+        "offline_plan",
+        "write_gate",
+    ),
+    "stdio.server_info": ("name", "version"),
+    "stdio.capabilities": ("version", "live_gate"),
+    "stdio.backend_capabilities": (
+        "write_verbs_enabled",
+        "console_exec_enabled",
+        "full_live_gate_passed",
+    ),
+    "stdio.offline_plan": ("valid", "status", "device_count"),
+}
+_REQUIRED_WRITE_GATE_ROW_KEYS = ("status", "codes", "runtime_verified", "full_live_gate_passed")
+_REQUIRED_ARTIFACT_KEYS = (
+    "kind",
+    "filename",
+    "sha256",
+    "sha256_before",
+    "sha256_after",
+    "passed",
+    "clean_install",
+    "venv_prefix",
+    "install",
+    "probe",
+)
+
+
+def _lookup(document: dict[str, Any], path: str) -> Any:
+    value: Any = document
+    for part in path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return _MISSING
+        value = value[part]
+    return value
+
+
+_MISSING = object()
+
+
+def _require_keys(
+    value: Any, keys: tuple[str, ...], label: str, violations: list[str]
+) -> dict[str, Any]:
+    """Fail closed when a required raw field is absent instead of comparing None."""
+    if not isinstance(value, dict):
+        violations.append(f"{label} is missing")
+        return {}
+    missing = [key for key in keys if key not in value]
+    if missing:
+        violations.append(f"{label} is missing keys: {', '.join(missing)}")
+    return value
 
 
 class VerificationError(RuntimeError):
@@ -275,11 +367,24 @@ def validate_probe_result(
 ) -> list[str]:
     """Re-validate the probe document instead of trusting its ``passed`` flag."""
     violations: list[str] = []
+    _require_keys(probe, _REQUIRED_PROBE_KEYS, "probe document", violations)
+    for path, keys in _REQUIRED_PROBE_MAPPING_KEYS.items():
+        _require_keys(_lookup(probe, path), keys, f"probe {path}", violations)
+    installed_distributions = probe.get("installed_distributions")
+    if not isinstance(installed_distributions, list) or not installed_distributions:
+        violations.append("probe did not record the installed distributions")
     required = set(required_checks if required_checks is not None else _REQUIRED_CHECK_NAMES)
     rows = probe.get("checks")
     if not isinstance(rows, list):
         rows = []
         violations.append("probe did not record any checks")
+    malformed = [
+        index
+        for index, row in enumerate(rows)
+        if not isinstance(row, dict) or "name" not in row or "passed" not in row
+    ]
+    if malformed:
+        violations.append(f"malformed probe check rows: {malformed}")
     names = [row.get("name") for row in rows if isinstance(row, dict)]
     duplicates = sorted({name for name in names if names.count(name) > 1})
     missing = sorted(required - set(names))
@@ -324,6 +429,10 @@ def validate_probe_result(
     for key in ("missing", "unexpected", "changed"):
         if package_files.get(key):
             violations.append(f"installed package files {key}: {package_files[key]}")
+    if not isinstance(package_files.get("count"), int) or not isinstance(
+        package_files.get("expected_count"), int
+    ):
+        violations.append("installed package file counts are not recorded as integers")
     if package_files.get("count") != package_files.get("expected_count"):
         violations.append(
             f"installed package file count {package_files.get('count')} != "
@@ -345,6 +454,30 @@ def validate_probe_result(
             violations.append(f"console script {name!r} is missing")
         elif not Path(path).resolve().is_relative_to(prefix):
             violations.append(f"console script {name!r} at {path} is outside venv")
+
+    help_smoke = probe.get("console_script_help")
+    if not isinstance(help_smoke, dict):
+        violations.append("console script help smoke results are missing")
+    else:
+        for name, invocations in _REQUIRED_CONSOLE_SCRIPT_HELP.items():
+            help_rows = help_smoke.get(name)
+            if not isinstance(help_rows, list) or len(help_rows) != len(invocations):
+                violations.append(f"console script help smoke for {name!r} is incomplete")
+                continue
+            for help_row, arguments in zip(help_rows, invocations):
+                expected_command = [name, *arguments, "--help"]
+                if not isinstance(help_row, dict):
+                    violations.append(f"console script help smoke for {name!r} is malformed")
+                    continue
+                if help_row.get("command") != expected_command:
+                    violations.append(
+                        f"console script help smoke for {name!r} ran {help_row.get('command')!r}"
+                    )
+                if help_row.get("returncode") != 0 or help_row.get("ok") is not True:
+                    violations.append(
+                        f"console script help smoke for {name!r} failed: "
+                        f"returncode {help_row.get('returncode')!r}"
+                    )
 
     direct_dependencies = probe.get("direct_dependencies") or {}
     if not direct_dependencies:
@@ -389,6 +522,9 @@ def validate_probe_result(
             f"write gate covers {sorted(write_gate)}, expected {sorted(_REQUIRED_WRITE_GATE_CALLS)}"
         )
     for tool_name, row in write_gate.items():
+        row = _require_keys(
+            row, _REQUIRED_WRITE_GATE_ROW_KEYS, f"write gate row {tool_name}", violations
+        )
         if row.get("status") != "rejected" or "writes_disabled" not in (row.get("codes") or []):
             violations.append(f"{tool_name} was not refused by the default write gate: {row}")
         if row.get("full_live_gate_passed") is not False:
@@ -428,6 +564,9 @@ def validate_receipt(
         violations.append(f"receipt covers artifacts {kinds}, expected sdist and wheel")
     for artifact in artifacts:
         kind = artifact.get("kind")
+        artifact = _require_keys(
+            artifact, _REQUIRED_ARTIFACT_KEYS, f"artifact {kind!r}", violations
+        )
         if artifact.get("passed") is not True:
             violations.append(f"{kind}: artifact verification did not pass")
         if not re.fullmatch(r"[0-9a-f]{64}", str(artifact.get("sha256", ""))):

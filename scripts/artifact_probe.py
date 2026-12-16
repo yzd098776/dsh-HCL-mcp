@@ -11,7 +11,9 @@ checkout can import:
 * every installed package file matches the reviewed source manifest byte for
   byte, including the packaged data files;
 * ``importlib.metadata`` reports the expected version and console entry points,
-  ``pip check`` is clean and every direct dependency lives inside the venv;
+  every console script is installed and answers ``--help`` (plain and per
+  subcommand for ``mcp-hcl-project``), ``pip check`` is clean and every direct
+  dependency lives inside the venv;
 * a real MCP stdio server started from the installed console script performs
   the initialize handshake, lists the 55-tool/6-resource contract, completes
   one offline planning call and refuses representative live writes while
@@ -39,6 +41,11 @@ CALL_TIMEOUT_SECONDS = 60
 REQUIRED_CONSOLE_SCRIPTS = {
     "mcp-hcl": "mcp_hcl.server:main",
     "mcp-hcl-lab": "mcp_hcl.lab_bundle:main",
+    "mcp-hcl-project": "mcp_hcl.project_cli:main",
+}
+#: Help invocations every installed console script must answer without a project.
+REQUIRED_CONSOLE_SCRIPT_HELP: dict[str, tuple[tuple[str, ...], ...]] = {
+    "mcp-hcl-project": ((), ("preflight",), ("restage",)),
 }
 #: Representative state-changing verbs that must refuse to run by default.
 REQUIRED_WRITE_GATE_CALLS = {
@@ -60,6 +67,7 @@ REQUIRED_CHECKS: tuple[str, ...] = (
     "module_version_matches_manifest",
     "console_entry_points_present",
     "console_scripts_installed",
+    "console_script_help_smoke",
     "installed_package_matches_source_manifest",
     "pip_check_clean",
     "declared_dependencies_installed",
@@ -169,6 +177,43 @@ def console_script_path(name: str) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def console_script_help(scripts: dict[str, str | None]) -> dict[str, list[dict[str, Any]]]:
+    """Run each installed console script's help so packaging mistakes show up."""
+    results: dict[str, list[dict[str, Any]]] = {}
+    for name, invocations in REQUIRED_CONSOLE_SCRIPT_HELP.items():
+        rows: list[dict[str, Any]] = []
+        executable = scripts.get(name)
+        for arguments in invocations:
+            command = [name, *arguments, "--help"]
+            row: dict[str, Any] = {"command": command, "returncode": None, "ok": False}
+            if not executable:
+                row["error"] = "console script is not installed"
+            else:
+                try:
+                    completed = subprocess.run(
+                        [executable, *arguments, "--help"],
+                        cwd=Path.cwd(),
+                        env=clean_environment(),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=CALL_TIMEOUT_SECONDS,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    row["error"] = f"{type(error).__name__}: {error}"
+                else:
+                    output = (completed.stdout + completed.stderr).strip()
+                    row["returncode"] = completed.returncode
+                    row["usage"] = "usage" in output.lower()
+                    row["output"] = output[-300:]
+                    row["ok"] = completed.returncode == 0 and row["usage"]
+            rows.append(row)
+        results[name] = rows
+    return results
 
 
 def parse_tool_result(result: Any) -> dict[str, Any]:
@@ -388,6 +433,14 @@ def collect_checks(
         "console_scripts_installed",
         all(resolved_scripts.values()),
         scripts=resolved_scripts,
+    )
+    help_smoke = console_script_help(resolved_scripts)
+    result["console_script_help"] = help_smoke
+    check(
+        checks,
+        "console_script_help_smoke",
+        all(row["ok"] for rows in help_smoke.values() for row in rows),
+        scripts=help_smoke,
     )
 
     actual_files = installed_package_files(import_path.parent)

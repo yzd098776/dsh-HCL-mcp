@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_CONSOLE_SCRIPTS = {
     "mcp-hcl": "mcp_hcl.server:main",
     "mcp-hcl-lab": "mcp_hcl.lab_bundle:main",
+    "mcp-hcl-project": "mcp_hcl.project_cli:main",
 }
 
 
@@ -67,12 +68,21 @@ def probe_document(version: str | None = None) -> dict:
         "schema_version": 1,
         "passed": True,
         "full_live_gate_passed": False,
-        "version": version,
-        "distribution_version": version,
+        "python": sys.version,
+        "executable": sys.executable,
         "prefix": str(prefix),
         "base_prefix": str((prefix.parent / "base").resolve()),
         "import_path": str(import_path),
+        "package_root": str(import_path.parent),
         "source_tree_shadowed": False,
+        "version": version,
+        "distribution_version": version,
+        "distribution": {
+            "name": "mcp-hcl",
+            "version": version,
+            "requires_python": ">=3.11",
+            "requires": ["mcp<2,>=1.28", "pydantic<3,>=2.11", "packaging<27,>=24"],
+        },
         "package_files": {
             "count": len(package_files),
             "expected_count": len(package_files),
@@ -86,8 +96,20 @@ def probe_document(version: str | None = None) -> dict:
             name: str(prefix / SCRIPT_DIR / f"{name}{EXE_SUFFIX}")
             for name in REQUIRED_CONSOLE_SCRIPTS
         },
+        "console_script_help": {
+            "mcp-hcl-project": [
+                {"command": ["mcp-hcl-project", "--help"], "returncode": 0, "ok": True},
+                {
+                    "command": ["mcp-hcl-project", "preflight", "--help"],
+                    "returncode": 0,
+                    "ok": True,
+                },
+                {"command": ["mcp-hcl-project", "restage", "--help"], "returncode": 0, "ok": True},
+            ]
+        },
         "direct_dependencies": dependencies,
         "dependency_roots": {name: str(site_packages / name) for name in dependencies},
+        "installed_distributions": [f"{name}=={value}" for name, value in dependencies.items()],
         "pyvenv_include_system_site_packages": "false",
         "stdio": {
             "server_info": {"name": "mcp-hcl", "version": version},
@@ -102,21 +124,24 @@ def probe_document(version: str | None = None) -> dict:
                 "console_exec_enabled": False,
                 "full_live_gate_passed": False,
             },
-            "offline_plan": {"valid": True, "device_count": 3},
+            "offline_plan": {"valid": True, "status": "verified", "device_count": 3},
             "write_gate": {
                 "hcl_backend_topology": {
                     "status": "rejected",
                     "codes": ["writes_disabled"],
+                    "runtime_verified": False,
                     "full_live_gate_passed": False,
                 },
                 "hcl_device_power": {
                     "status": "rejected",
                     "codes": ["writes_disabled"],
+                    "runtime_verified": False,
                     "full_live_gate_passed": False,
                 },
                 "hcl_console_exec": {
                     "status": "rejected",
                     "codes": ["writes_disabled"],
+                    "runtime_verified": False,
                     "full_live_gate_passed": False,
                 },
             },
@@ -161,6 +186,24 @@ class ArtifactProbeTests(unittest.TestCase):
 
     def test_console_scripts_pin_the_installed_entry_points(self) -> None:
         self.assertEqual(probe.REQUIRED_CONSOLE_SCRIPTS, REQUIRED_CONSOLE_SCRIPTS)
+
+    def test_console_script_help_smoke_pins_project_cli_help(self) -> None:
+        self.assertEqual(
+            probe.REQUIRED_CONSOLE_SCRIPT_HELP,
+            {"mcp-hcl-project": ((), ("preflight",), ("restage",))},
+        )
+        results = probe.console_script_help({"mcp-hcl-project": None})
+        rows = results["mcp-hcl-project"]
+        self.assertEqual(
+            [row["command"] for row in rows],
+            [
+                ["mcp-hcl-project", "--help"],
+                ["mcp-hcl-project", "preflight", "--help"],
+                ["mcp-hcl-project", "restage", "--help"],
+            ],
+        )
+        self.assertTrue(all(row["ok"] is False for row in rows))
+        self.assertTrue(all(row["returncode"] is None for row in rows))
 
     def test_installed_package_files_hashes_files_and_skips_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -481,6 +524,97 @@ class ArtifactVerifierTests(unittest.TestCase):
         )
         self.assertTrue(any("write gate" in violation for violation in violations), violations)
 
+    def test_validate_probe_result_rejects_missing_project_console_entry_point(self) -> None:
+        contract = verifier.load_contract(REPO_ROOT)
+        document = probe_document()
+        document["console_scripts"].pop("mcp-hcl-project")
+        document["console_script_paths"].pop("mcp-hcl-project")
+        violations = verifier.validate_probe_result(
+            document, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any("console entry point 'mcp-hcl-project'" in violation for violation in violations),
+            violations,
+        )
+        self.assertTrue(
+            any(
+                "console script 'mcp-hcl-project' is missing" in violation
+                for violation in violations
+            ),
+            violations,
+        )
+
+    def test_validate_probe_result_rejects_missing_raw_fields(self) -> None:
+        contract = verifier.load_contract(REPO_ROOT)
+        document = probe_document()
+        cases = []
+
+        missing_package_files = copy.deepcopy(document)
+        del missing_package_files["package_files"]
+        cases.append((missing_package_files, "probe package_files is missing"))
+
+        missing_counts = copy.deepcopy(document)
+        del missing_counts["package_files"]["count"]
+        cases.append((missing_counts, "package_files is missing keys: count"))
+
+        missing_status = copy.deepcopy(document)
+        del missing_status["stdio"]["offline_plan"]["status"]
+        cases.append((missing_status, "stdio.offline_plan is missing keys: status"))
+
+        missing_distribution = copy.deepcopy(document)
+        del missing_distribution["distribution"]
+        cases.append((missing_distribution, "probe distribution is missing"))
+
+        for candidate, expected in cases:
+            with self.subTest(expected=expected):
+                violations = verifier.validate_probe_result(
+                    candidate, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+                )
+                self.assertTrue(any(expected in violation for violation in violations), violations)
+
+    def test_validate_probe_result_rejects_incomplete_or_failing_help_smoke(self) -> None:
+        contract = verifier.load_contract(REPO_ROOT)
+        document = probe_document()
+
+        truncated = copy.deepcopy(document)
+        truncated["console_script_help"]["mcp-hcl-project"] = truncated["console_script_help"][
+            "mcp-hcl-project"
+        ][:1]
+        violations = verifier.validate_probe_result(
+            truncated, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any(
+                "help smoke for 'mcp-hcl-project' is incomplete" in violation
+                for violation in violations
+            ),
+            violations,
+        )
+
+        missing = copy.deepcopy(document)
+        del missing["console_script_help"]
+        violations = verifier.validate_probe_result(
+            missing, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any(
+                "console script help smoke results are missing" in violation
+                for violation in violations
+            ),
+            violations,
+        )
+
+        failing = copy.deepcopy(document)
+        failing["console_script_help"]["mcp-hcl-project"][1]["returncode"] = 1
+        failing["console_script_help"]["mcp-hcl-project"][1]["ok"] = False
+        violations = verifier.validate_probe_result(
+            failing, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+        )
+        self.assertTrue(
+            any("help smoke for 'mcp-hcl-project' failed" in violation for violation in violations),
+            violations,
+        )
+
     def test_validate_receipt_accepts_clean_receipt(self) -> None:
         self.assertEqual(verifier.validate_receipt(receipt_document(), probe_module=probe), [])
 
@@ -521,6 +655,14 @@ class ArtifactVerifierTests(unittest.TestCase):
                     any(expected in violation for violation in violations),
                     violations,
                 )
+
+    def test_validate_receipt_rejects_missing_raw_artifact_fields(self) -> None:
+        document = receipt_document()
+        del document["artifacts"][0]["filename"]
+        violations = verifier.validate_receipt(document, probe_module=probe)
+        self.assertTrue(
+            any("missing keys: filename" in violation for violation in violations), violations
+        )
 
 
 class WorkflowWiringTests(unittest.TestCase):
@@ -618,6 +760,12 @@ class BuiltWheelInstallTests(unittest.TestCase):
             self.assertEqual(record["probe_returncode"], 1, record)
             document = record["probe"]
             self.assertEqual(document["distribution_version"], version)
+            self.assertEqual(
+                document["console_scripts"]["mcp-hcl-project"], "mcp_hcl.project_cli:main"
+            )
+            self.assertTrue(
+                all(row["ok"] for row in document["console_script_help"]["mcp-hcl-project"])
+            )
             self.assertEqual(len(document["stdio"]["tool_names"]), 55)
             self.assertEqual(len(document["stdio"]["resource_uris"]), 6)
             self.assertTrue(document["stdio"]["offline_plan"]["valid"])
