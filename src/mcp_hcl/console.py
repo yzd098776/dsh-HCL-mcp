@@ -129,6 +129,68 @@ def _os_error(exc: OSError, *, stage: str, api: str) -> ConsoleError:
     )
 
 
+_PIPE_READMODE_BYTE = 0x00000000
+_PIPE_NOWAIT = 0x00000001
+
+
+def _pipe_nowait_fallback() -> bool:
+    """Python 3.11 on Windows has no ``os.set_blocking`` for pipe descriptors."""
+    return os.name == "nt" and not hasattr(os, "set_blocking")
+
+
+def set_pipe_nonblocking(descriptor: int) -> None:
+    """Put a pipe descriptor into polled non-blocking mode.
+
+    CPython 3.12 added ``os.set_blocking`` support for Windows pipes. On 3.11
+    the same native mode is selected with
+    ``SetNamedPipeHandleState(..., PIPE_NOWAIT, ...)``; reads on an empty pipe
+    then fail with ``EINVAL`` and full writes with ``ENOSPC``. The helpers
+    below translate those two native outcomes back into the
+    ``BlockingIOError``/``None`` contract that the rest of this module uses.
+    """
+    if hasattr(os, "set_blocking"):
+        os.set_blocking(descriptor, False)
+        return
+    if os.name != "nt":  # pragma: no cover - POSIX has had os.set_blocking since 3.5
+        raise OSError(errno.ENOSYS, "non-blocking pipe configuration is unavailable")
+    import _winapi
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(descriptor)
+    _winapi.SetNamedPipeHandleState(handle, _PIPE_READMODE_BYTE | _PIPE_NOWAIT, None, None)
+
+
+def _pipe_would_block(exc: OSError) -> bool:
+    return _pipe_nowait_fallback() and exc.errno in {errno.EINVAL, errno.ENOSPC}
+
+
+def read_pipe_nonblocking(descriptor: int, size: int = 65536) -> bytes | None:
+    """Read buffered pipe bytes without waiting.
+
+    Returns ``None`` when the non-blocking pipe has nothing buffered yet and
+    ``b""`` only at EOF, so poll loops can tell "wait" from "closed".
+    """
+    try:
+        return os.read(descriptor, size)
+    except BlockingIOError:
+        return None
+    except OSError as exc:
+        if _pipe_would_block(exc):
+            return None
+        raise
+
+
+def write_pipe_nonblocking(descriptor: int, payload: bytes) -> int:
+    try:
+        return os.write(descriptor, payload)
+    except OSError as exc:
+        if isinstance(exc, BlockingIOError):
+            raise
+        if _pipe_would_block(exc):
+            raise BlockingIOError(errno.EAGAIN, "pipe write buffer is full") from exc
+        raise
+
+
 def _require_single_pipe_instance(kernel, handle) -> None:
     """Prove endpoint exclusivity on the connected client handle, before I/O.
 
@@ -456,11 +518,10 @@ class ConsoleSession(_PolledSession):
 
     def _read_available(self) -> bytes:
         try:
-            return os.read(self._read_fd, 65536)
-        except BlockingIOError:
-            return b""
+            data = read_pipe_nonblocking(self._read_fd, 65536)
         except OSError as exc:
             raise _os_error(exc, stage="read", api="os.read") from exc
+        return b"" if data is None else data
 
     def send_raw(self, payload: bytes) -> None:
         deadline = time.monotonic() + self.write_timeout
@@ -478,7 +539,7 @@ class ConsoleSession(_PolledSession):
                     },
                 )
             try:
-                sent = os.write(self._write_fd, payload[offset:])
+                sent = write_pipe_nonblocking(self._write_fd, payload[offset:])
                 if sent == 0:
                     raise ConsoleError(
                         "Console channel closed during write",
@@ -761,7 +822,7 @@ def open_console_pipe(pipe_name: str, *, timeout: float = 2.0) -> int:
             time.sleep(min(0.05, remaining))
             continue
         try:
-            os.set_blocking(descriptor, False)
+            set_pipe_nonblocking(descriptor)
         except (OSError, ValueError) as exc:
             os.close(descriptor)
             raise ConsoleError(

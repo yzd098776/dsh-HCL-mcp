@@ -32,8 +32,11 @@ from mcp_hcl.console import (
     describe,
     endpoint,
     open_telnet,
+    read_pipe_nonblocking,
     resolve_endpoint,
+    set_pipe_nonblocking,
     telnet_endpoint,
+    write_pipe_nonblocking,
     writes_enabled_from_environment,
 )
 
@@ -66,15 +69,13 @@ kernel32.CloseHandle.argtypes = [wt.HANDLE]
 
 
 def _make_nonblocking(fd: int) -> int:
-    os.set_blocking(fd, False)
+    set_pipe_nonblocking(fd)
     return fd
 
 
 def _read_nonblocking(fd: int, size: int = 65536) -> bytes:
-    try:
-        return os.read(fd, size)
-    except BlockingIOError:
-        return b""
+    data = read_pipe_nonblocking(fd, size)
+    return b"" if data is None else data
 
 
 def _pump(fd: int, size: int, timeout: float = 3.0) -> bytes:
@@ -289,18 +290,18 @@ class NamedPipeServer:
             descriptor = msvcrt.open_osfhandle(self._handle, os.O_RDWR | os.O_BINARY)
             self._owns_handle = False
             try:
-                os.set_blocking(descriptor, False)
+                set_pipe_nonblocking(descriptor)
                 if self.banner:
                     os.write(descriptor, self.banner)
                 buffer = b""
                 while not self._stop.is_set():
                     try:
-                        chunk = os.read(descriptor, 4096)
-                    except BlockingIOError:
-                        time.sleep(0.02)
-                        continue
+                        chunk = read_pipe_nonblocking(descriptor, 4096)
                     except OSError:
                         break
+                    if chunk is None:
+                        time.sleep(0.02)
+                        continue
                     if not chunk:
                         break
                     buffer += chunk
@@ -494,6 +495,30 @@ class ConsoleSessionTests(unittest.TestCase):
             os.close(peer_write)
         self.assertEqual(output, b"")
         self.assertGreaterEqual(elapsed, 0.35)
+
+
+class PipeNonblockingHelperTests(unittest.TestCase):
+    def test_helpers_do_not_wait_on_empty_reads_or_full_writes(self) -> None:
+        read_fd, write_fd = os.pipe()
+        try:
+            set_pipe_nonblocking(read_fd)
+            set_pipe_nonblocking(write_fd)
+            started = time.monotonic()
+            self.assertIsNone(read_pipe_nonblocking(read_fd, 8))
+            self.assertLess(time.monotonic() - started, 0.5)
+
+            written = 0
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    written += write_pipe_nonblocking(write_fd, b"x" * 512)
+            self.assertGreater(written, 0)
+            self.assertEqual(read_pipe_nonblocking(read_fd, 4), b"xxxx")
+        finally:
+            for descriptor in (read_fd, write_fd):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
 
 
 class TelnetBridgeTests(unittest.TestCase):
