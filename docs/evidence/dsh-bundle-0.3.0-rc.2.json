@@ -1,0 +1,120 @@
+{
+  "probe": "dsh_bundle_compose_stdio_smoke",
+  "passed": true,
+  "generated_at": "2026-12-16T05:07:31+00:00",
+  "commit": {
+    "sha": "162d136660d3341e640ce3f3c062e0b87537bd50",
+    "dirty": false,
+    "branch": "main",
+    "source": "git",
+    "ci_sha": null,
+    "ci_sha_matches": null
+  },
+  "expected": {
+    "profile": "hcl-smoke",
+    "server": "mcp-hcl",
+    "tool_count": 55,
+    "patch_env": {
+      "MCP_HCL_SCHEMA_MODE": "dsh",
+      "MCP_HCL_ALLOW_LIVE_WRITE": "0"
+    },
+    "bundle_section": "# == dsh-mcp-hcl"
+  },
+  "checks": {
+    "failures": []
+  },
+  "package": {
+    "name": "dsh-mcp-hcl",
+    "version": "0.5.0",
+    "engines": {
+      "dsh": "^0.3.0-rc.2"
+    }
+  },
+  "engines": {
+    "root": "^0.3.0-rc.2",
+    "dsh_package": "^0.3.0-rc.2"
+  },
+  "bundle": {
+    "tarball": "dsh-mcp-hcl-0.5.0.tgz",
+    "sha256": "9888eed848546667dc05beb62f46959759403769bba5932c888fba802220290f",
+    "shasum": "f69df298efb079bb24b0452ddd017fb37322c147",
+    "integrity": "sha512-MEHtn7DMQvhhf1Dd/4ygi25x1nFb4901/EJp2nW/ma+8AA9X/KbVI+4YyVHq3crORpBKH84qqMWn/jpI+aXbEA==",
+    "size": 8592,
+    "files": [
+      "LICENSE",
+      "README.md",
+      "dsh/cordis.patch.yml",
+      "dsh/README.md",
+      "package.json"
+    ]
+  },
+  "isolation": {
+    "fresh_temp_home": "C:\\Users\\yzd\\AppData\\Local\\Temp\\dsh-hcl-bundle-xcxfl5fa\\home",
+    "workspace": "C:\\Users\\yzd\\AppData\\Local\\Temp\\dsh-hcl-bundle-xcxfl5fa\\workspace",
+    "protected_paths": [
+      "C:\\Users\\yzd\\.dsh",
+      "C:\\Users\\yzd\\.dsh",
+      "C:\\Users\\yzd\\.dsh\\profiles\\desktop"
+    ],
+    "user_profile_used": false,
+    "temp_retained": false
+  },
+  "runtime": {
+    "dsh_version": "0.3.0-rc.2",
+    "mcp_client_version": "0.3.0-rc.2",
+    "node": "v24.22.3",
+    "dsh_install_dir": "D:\\dsh harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh",
+    "dsh_node_executable": "D:\\dsh harness\\DeepSeek Harness.exe",
+    "console_script": "C:\\Users\\yzd\\AppData\\Local\\Temp\\dsh-hcl-venvs\\py312-pinned\\Scripts\\mcp-hcl.exe"
+  },
+  "compose": {
+    "profile": "hcl-smoke",
+    "bundle_section_present": true,
+    "dump_sha256": "3e6473a645f2f12c16c3e27ebbe396211481e0a64c019027f0aa03504c47f904",
+    "row": {
+      "id": "mcp-hcl",
+      "name": "@deepseek-ai/dsh-mcp-client",
+      "config": {
+        "serverName": "hcl",
+        "transport": "stdio",
+        "command": "mcp-hcl",
+        "args": [],
+        "failOnStartupError": false,
+        "toolCallTimeoutMs": 120000,
+        "env": {
+          "MCP_HCL_SCHEMA_MODE": "dsh",
+          "MCP_HCL_ALLOW_LIVE_WRITE": "0"
+        }
+      }
+    },
+    "resolved": {
+      "serverName": "hcl",
+      "transport": "stdio",
+      "command": "mcp-hcl",
+      "args": [],
+      "cwd": "",
+      "env": {
+        "MCP_HCL_SCHEMA_MODE": "dsh",
+        "MCP_HCL_ALLOW_LIVE_WRITE": "0"
+      },
+      "toolLoading": "eager",
+      "expandTemplates": false
+    }
+  },
+  "stdio": {
+    "probe": "dsh_mcp_client_host_probe",
+    "ok": true,
+    "serverInfo": {
+      "name": "mcp-hcl",
+      "version": "0.5.0"
+    },
+    "tool_count": 55,
+    "truncated": false,
+    "closeConfirmed": true,
+    "durationMs": 1270
+  },
+  "artifacts": {
+    "composed_dump_sha256": "3e6473a645f2f12c16c3e27ebbe396211481e0a64c019027f0aa03504c47f904",
+    "probe_receipt": "probe-receipt.json"
+  }
+}
