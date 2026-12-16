@@ -561,9 +561,16 @@ class WorkflowWiringTests(unittest.TestCase):
     "guarded acceptance runs cannot create subprocesses; run this module directly",
 )
 class BuiltWheelInstallTests(unittest.TestCase):
-    """Build a real wheel from this checkout and install it non-editable."""
+    """Build a real wheel from this checkout and install it non-editable.
 
-    def test_built_wheel_installs_into_fresh_venv_and_serves_contract(self) -> None:
+    The install is deliberately allowed to see the base interpreter's packages
+    so the test can run on a machine without a pre-populated wheel cache. That
+    mode must never be reported as clean evidence, so the verifier has to fail
+    the run even though the real install and MCP probe succeeded; the test
+    asserts both the real work and that refusal.
+    """
+
+    def test_built_wheel_installs_and_non_clean_mode_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             dist = workspace / "dist"
@@ -604,8 +611,11 @@ class BuiltWheelInstallTests(unittest.TestCase):
                 keep_workspace=False,
                 workspace_parent=workspace,
             )
-            self.assertTrue(record["passed"], record.get("violations"))
-            self.assertFalse(record["clean_install"])
+            # The real install and stdio probe must still have happened; the
+            # probe exits non-zero because the inherited site packages make the
+            # run unclean, which is exactly the refusal under test.
+            self.assertEqual(record["install"]["returncode"], 0, record)
+            self.assertEqual(record["probe_returncode"], 1, record)
             document = record["probe"]
             self.assertEqual(document["distribution_version"], version)
             self.assertEqual(len(document["stdio"]["tool_names"]), 55)
@@ -621,6 +631,16 @@ class BuiltWheelInstallTests(unittest.TestCase):
             )
             self.assertFalse(
                 document["stdio"]["write_gate"]["hcl_device_power"]["full_live_gate_passed"]
+            )
+            # ... but a venv that inherits site packages is never clean evidence.
+            self.assertIs(record["passed"], False)
+            self.assertIs(record["clean_install"], False)
+            self.assertTrue(
+                any(
+                    "inherits system site packages" in violation
+                    for violation in record["violations"]
+                ),
+                record["violations"],
             )
 
 
