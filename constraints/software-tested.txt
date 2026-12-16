@@ -3,13 +3,13 @@
 # Resolved on 2026-12-16 from a fresh `pip install -e ".[dev]"` in an empty
 # CPython 3.12.10 virtual environment on Windows 11 x64. pyproject.toml (the
 # dependency source) is unchanged from commit 64cb36d. Clean installations
-# with these exact pins passed `pip check` on CPython 3.12.10 and Python 3.11.17, and
-# the installed console-script stdio smoke passed on 3.12.10; CI applies this
-# file to the 3.11/3.12 Windows-Linux matrix (see offline-stdio-ci.yml), where
-# it is the authoritative full-suite run. A local full-suite run on the
-# resolving workstation is limited by its PowerShell execution policy and
-# load-sensitive native pipe/telnet tests, so it is not the release evidence.
-# Refresh a pin only after the full pinned matrix has passed.
+# with these exact pins passed `pip check` on CPython 3.12.10 and Python 3.11.17;
+# the installed console-script stdio smoke passed on both. The pinned
+# CPython 3.12.10 full suite also passed locally when run serially with
+# PSExecutionPolicyPreference=Bypass (546 tests run, 4 skipped); CI applies
+# this file to the 3.11/3.12 Windows-Linux matrix (see offline-stdio-ci.yml)
+# as the authoritative cross-platform run. Refresh a pin only after the full
+# pinned matrix has passed.
 #
 # Not pinned: pip itself and PEP 517 build-isolation requirements such as
 # setuptools>=77, which pip resolves in a throwaway build environment.

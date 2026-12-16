@@ -26,6 +26,10 @@ concurrency:
 env:
   MCP_HCL_ALLOW_LIVE_WRITE: "0"
   PYTHONIOENCODING: "utf-8"
+  # Several suite tests invoke the repository's unsigned PowerShell scripts.
+  # Local verification needed this override even when run serially; it only
+  # affects PowerShell child processes of the test run.
+  PSExecutionPolicyPreference: "Bypass"
 
 jobs:
   pinned-constraints:
