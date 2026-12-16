@@ -527,9 +527,10 @@ class RestageTests(MaintenanceFixture):
             import _winapi
 
             _winapi.CreateJunction(str(target), str(link))
+            self.addCleanup(lambda: os.rmdir(link) if os.path.lexists(link) else None)
         else:
             link.symlink_to(target, target_is_directory=True)
-        self.addCleanup(lambda: os.rmdir(link) if os.path.lexists(link) else None)
+            self.addCleanup(lambda: os.unlink(link) if os.path.lexists(link) else None)
         plain_file = self.root / "plain-file"
         plain_file.write_bytes(b"not a directory")
         before = snapshot(self.root)
