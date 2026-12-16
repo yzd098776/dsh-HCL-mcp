@@ -182,6 +182,43 @@ dsh plugin --profile desktop add dsh-mcp-hcl  # 从 npm registry 装插件包
 安装包不会替使用者装 Python 服务、不会创建工程、不会开机或打开 GUI；`failOnStartupError`
 为 `false`，因此没装 HCL 时服务仍能启动，只是原生工具不可用。
 
+### 版本兼容与验证范围（engines.dsh）
+
+根包与 `dsh/package.json` 都声明：
+
+```json
+"engines": { "dsh": "^0.3.0-rc.2" }
+```
+
+按 DSH 的 `engines.dsh` 语义，存在该字段时由它单独决定准入；下界取本次运行的
+0.3.0-rc.2 本身，caret 范围即 `>=0.3.0-rc.2 <0.4.0`。它取代此前针对
+0.1.0-rc.7 / 0.2.1-rc.2 的旧声明；下界由下面的本地实测支撑，不表示更高 0.3.x
+或 0.4+ 版本已逐一验证。
+
+2026-12-16 在隔离环境中完成（不读写用户 profile、不启动 HCL、不调用任何工具）：
+
+1. 对当前检出执行 `npm pack` 得到 `dsh-mcp-hcl@0.5.0` tarball；在全新临时
+   `DSH_HOME` 中用 `--profile hcl-smoke --from-default-profile headless` 初始化
+   profile，再执行 `dsh plugin --profile hcl-smoke add --offline <tarball>`。
+   `dsh --profile hcl-smoke --dump-config` 输出包含 `# == dsh-mcp-hcl` 段以及
+   `id: mcp-hcl` 行：`@deepseek-ai/dsh-mcp-client`、`serverName: hcl`、
+   `transport: stdio`、`command: mcp-hcl`、`args: []`、`failOnStartupError: false`、
+   `toolCallTimeoutMs: 120000`，`env` 为 `MCP_HCL_SCHEMA_MODE=dsh` 与
+   `MCP_HCL_ALLOW_LIVE_WRITE=0`。
+2. 用已安装的 DSH 0.3.0-rc.2 自带的 `McpClientHost.validate` / `probe` 对同一
+   compose 结果做真实 MCP stdio 握手（不是手写 JSON-RPC）：`ok=true`、serverInfo
+   为 `mcp-hcl 0.5.0`、55 个工具、`truncated=false`、`closeConfirmed=true`；
+   全程未调用工具，不需要模型或 API key。
+3. 可复现脚本为 `scripts/verify_dsh_bundle.py`（DSH 侧探测在
+   `scripts/dsh_stdio_probe.mjs`）：每次新建临时 `DSH_HOME` 与空 workspace，并
+   拒绝落在 `~/.dsh`、当前 `DSH_HOME` 或 `DSH_PROFILE_DIR` 内的路径。收据
+   `docs/evidence/dsh-bundle-0.3.0-rc.2.json` 记录精确 commit、tarball 与
+   compose dump 的 SHA-256、compose 行与探测结果。
+
+未覆盖：在完整 DSH 会话（headless 或桌面）里加载该 bundle 后由模型发起一次工具
+调用需要 LLM 凭据，本次未做；因此这里只声称 bundle 的 compose 结果与 DSH 自带
+MCP 客户端的真实 stdio 握手，不声称完整会话已跑通。
+
 ## 校验结果
 
 离线（不连设备、不启动 HCL GUI）：
@@ -264,8 +301,16 @@ HCL 正在运行的机器，非离线模拟：
   `stage-receipt.json`），对 GUI 里正在跑的工程会报
   `Only staged projects may be deployed`。要带备份与回滚地批量下发，先
   `hcl_stage_copy`。
-- `connectivity_verified`、`guest_boot_verified`、`full_live_gate_passed` 恒为
-  `false`，这是合同写死的：MCP 从不声称验证过 guest 启动或端到端连通性。
+- `connectivity_verified` 不是恒假：`hcl_verify_connectivity`
+  （`deployment.connectivity`）只在 native 通道且本次有界目标 ping 的统计满足
+  `transmitted == received == count` 且 `loss=0%` 时为 `true`，其
+  `verified_scope` 是 `measured_ping_statistics_only`。它只代表这次 ping 测量，
+  不代表端到端业务连通性；合成输出的 scope 是 `synthetic_ping_statistics_only`，
+  此时 `connectivity_verified` 仍为 `false`。`guest_boot_verified` 仍恒为
+  `false`：MCP 不声称验证过 guest 启动。`full_live_gate_passed` 也不是单个 ping
+  的结果，而是 `live_acceptance` 的独立完整门禁（`network_gate_passed`、观察到
+  native channels、`gui.project_identity_verified` 同时成立）；其它多数工具默认
+  仍为 `false`。
 
 ### 离线检查与重新 stage
 

@@ -1,0 +1,52 @@
+# Tested dependency constraints for the offline software suite and stdio smoke.
+#
+# Resolved on 2026-12-16 from a fresh `pip install -e ".[dev]"` in an empty
+# CPython 3.12.10 virtual environment on Windows 11 x64. pyproject.toml (the
+# dependency source) is unchanged from commit 64cb36d. Clean installations
+# with these exact pins passed `pip check` on CPython 3.12.10 and Python 3.11.17, and
+# the installed console-script stdio smoke passed on 3.12.10; CI applies this
+# file to the 3.11/3.12 Windows-Linux matrix (see offline-stdio-ci.yml), where
+# it is the authoritative full-suite run. A local full-suite run on the
+# resolving workstation is limited by its PowerShell execution policy and
+# load-sensitive native pipe/telnet tests, so it is not the release evidence.
+# Refresh a pin only after the full pinned matrix has passed.
+#
+# Not pinned: pip itself and PEP 517 build-isolation requirements such as
+# setuptools>=77, which pip resolves in a throwaway build environment.
+# pywin32 is a Windows-only transitive dependency; pip ignores the line on
+# Linux where the requirement is inactive.
+#
+# Usage:
+#   python -m pip install -c constraints/software-tested.txt -e ".[dev]"
+annotated-types==0.8.0
+anyio==4.16.0
+attrs==26.1.0
+certifi==2026.11.20
+cffi==2.1.1
+click==8.5.1
+cryptography==51.0.1
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+httpx-sse==0.4.3
+idna==3.22
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+mcp==1.30.0
+packaging==26.4
+pycparser==3.12
+pydantic==2.14.4
+pydantic-settings==2.16.4
+pydantic_core==2.50.5
+PyJWT==2.15.1
+python-dotenv==1.2.4
+python-multipart==0.0.34
+pywin32==312
+referencing==0.37.0
+rpds-py==2026.9.1
+ruff==0.17.0
+sse-starlette==4.0.1
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.57.0

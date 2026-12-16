@@ -15,7 +15,7 @@ connector row to the active DSH profile; the actual work happens in the
 
 | Requirement | Notes |
 |---|---|
-| DeepSeek Harness | 0.1.0-rc.7 or newer, no upper bound; compose verified with the 0.1.0-rc.7 CLI and the 0.2.1-rc.2 desktop app, and `dsh plugin` requires `--profile <name>` |
+| DeepSeek Harness | `^0.3.0-rc.2` (bundle compose and the DSH MCP client stdio handshake verified on 0.3.0-rc.2; `dsh plugin` requires `--profile <name>`) |
 | Python | 3.11+ |
 | `mcp-hcl` on `PATH` | `pipx install mcp-hcl`, or `uv tool install mcp-hcl`, or point `command:` at an absolute `.exe` |
 | HCL / H3C Cloud Lab | Windows only, for the native (live-lab) tools; offline planning and staging work without it |
@@ -77,6 +77,25 @@ read-only ones carry `readOnlyHint: true` and device-mutating ones
 `destructiveHint: true`. If the Harness reports a connection error, run
 `mcp-hcl` manually — a missing HCL install only disables the native tools, it
 does not prevent startup.
+
+### Version compatibility
+
+Both the root manifest and `dsh/package.json` declare
+`"engines": {"dsh": "^0.3.0-rc.2"}`. The lower bound is the exact runtime
+version used for verification (`>=0.3.0-rc.2 <0.4.0`); the earlier
+0.1.0-rc.7 / 0.2.1-rc.2 evidence is superseded and is not used to declare a
+range.
+
+The supporting smoke runs in a brand-new temporary `DSH_HOME` and empty
+workspace: `npm pack` tarball → `dsh plugin --profile hcl-smoke add --offline`
+→ `--dump-config` shows the `mcp-hcl` row → DSH's own `McpClientHost.probe`
+completes the real MCP stdio handshake (`mcp-hcl 0.5.0`, 55 tools, confirmed
+close). No tool is called, no HCL instance is started, live writes stay
+disabled, and the user's profile is never used. Reproduce with
+`python scripts/verify_dsh_bundle.py` from a checkout (it needs a local DSH
+installation and pnpm; see the script docstring); the machine-readable
+receipt is `docs/evidence/dsh-bundle-0.3.0-rc.2.json`. A full model-driven
+session loading the bundle is not covered by this smoke.
 
 ## Uninstall
 

@@ -19,6 +19,9 @@
     "url": "git+https://github.com/yzd098776/dsh-HCL-mcp.git"
   },
   "homepage": "https://github.com/yzd098776/dsh-HCL-mcp#readme",
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

@@ -1,0 +1,99 @@
+# Cross-platform offline stdio CI for mcp-hcl.
+#
+# Dependency installation uses PyPI, but everything exercised afterwards is
+# offline: MCP_HCL_ALLOW_LIVE_WRITE is 0, the stdio smoke uses a synthetic
+# HCL-like tree in a temporary directory, and no HCL, device, serial port or
+# network peer is contacted. This workflow never publishes, pushes or releases.
+#
+# The pinned-constraints lane installs the exact versions recorded in
+# constraints/software-tested.txt. The fresh-dependencies lane deliberately
+# installs without that file so a newly released compatible dependency is
+# detected instead of silently hidden by the pins.
+name: Offline stdio CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-stdio-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MCP_HCL_ALLOW_LIVE_WRITE: "0"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  pinned-constraints:
+    name: pinned constraints (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Check out the reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install tested dependency constraints
+        run: |
+          python -m pip install --disable-pip-version-check -c constraints/software-tested.txt -e ".[dev]"
+          python -m pip check
+      - name: Run offline suite and record evidence
+        run: python scripts/check_all.py --receipt-root work/ci-checks
+      - name: Run installed console-script stdio smoke
+        run: python scripts/verify_offline_stdio.py --receipt work/stdio-smoke/receipt.json
+      - name: Upload offline evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: offline-stdio-${{ matrix.os }}-py${{ matrix.python-version }}-run${{ github.run_attempt }}
+          path: |
+            work/ci-checks/
+            work/stdio-smoke/
+          if-no-files-found: warn
+          retention-days: 14
+
+  fresh-dependencies:
+    name: fresh dependencies compatibility (ubuntu-latest, Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out the reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Install freshly resolved dependencies without constraints
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          python -m pip check
+      - name: Run offline suite and record evidence
+        run: python scripts/check_all.py --receipt-root work/ci-checks
+      - name: Run installed console-script stdio smoke
+        run: python scripts/verify_offline_stdio.py --receipt work/stdio-smoke/receipt.json
+      - name: Upload fresh-dependency evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: offline-stdio-fresh-ubuntu-latest-py3.12-run${{ github.run_attempt }}
+          path: |
+            work/ci-checks/
+            work/stdio-smoke/
+          if-no-files-found: warn
+          retention-days: 14
