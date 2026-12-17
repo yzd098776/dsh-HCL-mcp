@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import ast
 import copy
+import ctypes
 import importlib.util
 import json
 import re
-import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+from software_fixtures import SoftwareCase
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_DIR = REPO_ROOT / "scripts"
@@ -576,39 +578,37 @@ class OfflineSuiteSelectionTests(unittest.TestCase):
 
 
 class SoftwareFixturePortabilityTests(unittest.TestCase):
+    _MISSING = object()
+
+    @classmethod
+    def _restore_windll(cls, original) -> None:
+        # SoftwareCase's cleanup runs patch.stopall(), so restoration must not
+        # depend on a test-owned mock staying registered with mock.patch.
+        if original is cls._MISSING:
+            if hasattr(ctypes, "WinDLL"):
+                del ctypes.WinDLL
+        else:
+            setattr(ctypes, "WinDLL", original)
+
     def test_synthetic_fixture_runs_without_ctypes_windll(self) -> None:
         """A POSIX ctypes has no WinDLL; the fixture must still install its sentinel."""
-        script = "\n".join(
-            [
-                "import ctypes, sys, unittest",
-                "tests, src = sys.argv[1:3]",
-                "sys.path[:0] = [src, tests]",
-                "del ctypes.WinDLL",
-                "from software_fixtures import SoftwareCase",
-                "class Guarded(SoftwareCase):",
-                "    def test_native_identity_stays_blocked(self):",
-                "        with self.assertRaisesRegex(",
-                "            AssertionError, 'Unexpected native identity/pipe API'",
-                "        ):",
-                "            ctypes.WinDLL('kernel32')",
-                "result = unittest.TextTestRunner(verbosity=0).run(",
-                "    unittest.TestLoader().loadTestsFromTestCase(Guarded)",
-                ")",
-                "print('windll_after_cleanup=%r' % hasattr(ctypes, 'WinDLL'))",
-                "raise SystemExit(0 if result.wasSuccessful() else 1)",
-            ]
-        )
-        completed = subprocess.run(
-            [sys.executable, "-c", script, str(REPO_ROOT / "tests"), str(REPO_ROOT / "src")],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("windll_after_cleanup=False", completed.stdout)
+
+        class Guarded(SoftwareCase):
+            def test_native_identity_stays_blocked(self):
+                with self.assertRaisesRegex(AssertionError, "Unexpected native identity/pipe API"):
+                    ctypes.WinDLL("kernel32")
+
+        original = getattr(ctypes, "WinDLL", self._MISSING)
+        result = unittest.TestResult()
+        with ExitStack() as stack:
+            stack.callback(self._restore_windll, original)
+            if original is not self._MISSING:
+                del ctypes.WinDLL
+            Guarded("test_native_identity_stays_blocked").run(result)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(getattr(ctypes, "WinDLL", self._MISSING), original)
 
 
 class StdioContractEvaluationTests(unittest.TestCase):
