@@ -21,7 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_project_build import configure_fixture, explicit_map, snapshot
+from test_project_build import configure_fixture, explicit_map, freeze_readonly, snapshot
 
 from mcp_hcl import project_cli
 from mcp_hcl.catalog import HclCatalog
@@ -89,7 +89,9 @@ class MaintenanceFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        # Canonicalise the fixture root so expected paths use the same spelling
+        # as the resolved paths returned by restage (Windows 8.3 short names).
+        self.root = Path(self.temporary.name).resolve()
         self.paths = configure_fixture(self.root)
         self.source = self.paths["project"]
         self.output = self.paths["output"]
@@ -765,6 +767,9 @@ class RestageTests(MaintenanceFixture):
 
     def test_restage_accepts_explicit_output_root_and_detects_source_change(self):
         old_project, _ = self.build_old_stage()
+        # A staged copy can carry read-only directories; rollback must remove
+        # the temporary stage without leaving .hcl-stage behind.
+        self.addCleanup(freeze_readonly(self.source / "DeviceConfig"))
         alternative = self.root / "other-stages"
         result = self.restage(old_project, stage_name="other", output_root=str(alternative))
         self.assertEqual(Path(result["project_directory"]), alternative / "other" / "lab1")

@@ -229,13 +229,132 @@ def _check_port(port: str) -> None:
 
 
 def _discard(tree: Path) -> None:
-    """Remove an abandoned stage without hiding the error that abandoned it."""
-    for path in sorted(tree.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+    """Remove an abandoned stage without hiding the error that abandoned it.
+
+    A staged copy preserves source permissions, so cleanup has to clear
+    read-only flags first.  On POSIX only owned directories are chmoded (to
+    owner read/write/execute): files are unlinked without touching their mode,
+    which also leaves hard-link peers outside the stage alone.  POSIX cleanup
+    walks the tree through no-follow directory descriptors and unlinks links
+    instead of traversing them, so it cannot reach a target outside the stage.
+    Windows cleanup likewise tests links before descending into an entry.
+    """
+    if os.name != "nt":
+        _discard_posix(tree)
+        return
+    try:
+        info = tree.lstat()
+    except OSError:
+        return
+    if linked(tree) or not stat.S_ISDIR(info.st_mode):
+        return
+    _remove_owned_windows_tree(tree)
+    try:
+        os.rmdir(tree)
+    except OSError:
+        pass
+
+
+def _remove_owned_windows_tree(directory: Path) -> None:
+    """Best-effort cleanup of one owned Windows directory without link traversal."""
+    try:
+        directory.chmod(stat.S_IWRITE | stat.S_IREAD)
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except OSError:
+        return
+    for entry in children:
+        path = directory / entry.name
+        if linked(path):
+            # Remove the link itself when possible; never its target.
+            for remove in (os.rmdir, os.unlink):
+                try:
+                    remove(path)
+                    break
+                except OSError:
+                    continue
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if is_dir:
+            _remove_owned_windows_tree(path)
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+            continue
         try:
             path.chmod(stat.S_IWRITE | stat.S_IREAD)
+            os.unlink(path)
         except OSError:
             pass
-    shutil.rmtree(tree, ignore_errors=True)
+
+
+def _posix_dir_flags() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
+def _remove_owned_dir_fd(fd: int) -> None:
+    """Empty one owned directory through ``fd`` without following any link."""
+    try:
+        os.fchmod(fd, stat.S_IRWXU)
+        names = os.listdir(fd)
+    except OSError:
+        return
+    for name in names:
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child_fd = os.open(name, _posix_dir_flags(), dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                _remove_owned_dir_fd(child_fd)
+            finally:
+                os.close(child_fd)
+            try:
+                os.rmdir(name, dir_fd=fd)
+            except OSError:
+                pass
+            continue
+        # Unlinking needs no mode change on the file itself; symlinks and
+        # hard links are removed as entries without touching their targets.
+        try:
+            os.unlink(name, dir_fd=fd)
+        except OSError:
+            pass
+
+
+def _discard_posix(tree: Path) -> None:
+    """Best-effort removal of an owned POSIX tree, without following symlinks."""
+    try:
+        info = os.lstat(tree)
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return
+    try:
+        root_fd = os.open(tree, _posix_dir_flags())
+    except OSError:
+        return
+    try:
+        _remove_owned_dir_fd(root_fd)
+    finally:
+        os.close(root_fd)
+    try:
+        os.rmdir(tree)
+    except OSError:
+        pass
 
 
 class ProjectStore:

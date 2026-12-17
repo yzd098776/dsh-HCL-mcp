@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +12,7 @@ from unittest.mock import patch
 from test_mcp_contract import build_fixture, call, mcp_session
 
 from mcp_hcl.catalog import HclCatalog
-from mcp_hcl.project import ProjectError, ProjectStore
+from mcp_hcl.project import ProjectError, ProjectStore, _discard
 from mcp_hcl.project_build import stage_plan
 
 
@@ -63,6 +65,25 @@ def explicit_map():
 
 def snapshot(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def freeze_readonly(root):
+    """Make ``root`` read-only in place and return a callback restoring the modes."""
+    saved = {}
+    items = [root, *root.rglob("*")]
+    for path in sorted(items, key=lambda item: len(item.parts), reverse=True):
+        mode = path.lstat().st_mode
+        saved[path] = stat.S_IMODE(mode)
+        path.chmod(0o555 if stat.S_ISDIR(mode) else 0o444)
+
+    def restore():
+        for path in sorted(saved, key=lambda item: len(item.parts)):
+            try:
+                path.chmod(saved[path])
+            except OSError:
+                pass
+
+    return restore
 
 
 class ProjectCompilationTests(unittest.TestCase):
@@ -160,12 +181,55 @@ class ProjectCompilationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.paths["project"]), self.before)
 
     def test_rename_failure_cleans_temporary_stage_and_keeps_original(self):
+        # A copied ConfigDisk can be read-only; rollback must still clear it.
+        self.addCleanup(freeze_readonly(self.paths["project"] / "ConfigDisk"))
         with patch("mcp_hcl.project.os.rename", side_effect=OSError("simulated disk failure")):
             with self.assertRaises(OSError):
                 self.build()
         self.assertFalse((self.paths["output"] / "Build").exists())
         self.assertEqual(list(self.paths["output"].glob(".hcl-stage-*")), [])
         self.assertEqual(snapshot(self.paths["project"]), self.before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission and symlink semantics")
+    def test_discard_removes_readonly_owned_tree_without_following_links(self):
+        outside = Path(self.temporary.name) / "outside-target"
+        kept = outside / "keep"
+        kept.mkdir(parents=True)
+        sentinel = kept / "sentinel.bin"
+        sentinel.write_bytes(b"outside data")
+        sentinel.chmod(0o444)
+        kept.chmod(0o500)
+        self.addCleanup(kept.chmod, 0o700)
+        outside_mode = stat.S_IMODE(kept.lstat().st_mode)
+        sentinel_mode = stat.S_IMODE(sentinel.lstat().st_mode)
+
+        stage = self.paths["output"] / ".hcl-stage-owned"
+        nested = stage / "readonly"
+        nested.mkdir(parents=True)
+        owned_file = nested / "owned.txt"
+        owned_file.write_bytes(b"owned data")
+        owned_file.chmod(0o444)
+        nested.chmod(0o500)
+        (stage / "link-dir").symlink_to(outside, target_is_directory=True)
+        (stage / "link-file").symlink_to(sentinel)
+        hardlink = stage / "hardlink.bin"
+        hardlink.hardlink_to(sentinel)
+        self.assertEqual(sentinel.stat().st_nlink, 2)
+
+        _discard(stage)
+
+        self.assertFalse(os.path.lexists(stage))
+        self.assertEqual(sentinel.read_bytes(), b"outside data")
+        self.assertEqual(sentinel.stat().st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(kept.lstat().st_mode), outside_mode)
+        self.assertEqual(stat.S_IMODE(sentinel.lstat().st_mode), sentinel_mode)
+        self.assertEqual([path.name for path in outside.iterdir()], ["keep"])
+
+        alias = self.paths["output"] / ".hcl-stage-alias"
+        alias.symlink_to(outside, target_is_directory=True)
+        _discard(alias)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(sentinel.read_bytes(), b"outside data")
 
 
 class ProjectCompilationStdioTests(unittest.IsolatedAsyncioTestCase):
