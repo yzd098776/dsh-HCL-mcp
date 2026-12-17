@@ -136,7 +136,11 @@ class SoftwareCase(unittest.TestCase):
             side_effect=AssertionError("Unexpected native pipe"),
         ).start()
         patch(
-            "ctypes.WinDLL", side_effect=AssertionError("Unexpected native identity/pipe API")
+            "ctypes.WinDLL",
+            side_effect=AssertionError("Unexpected native identity/pipe API"),
+            # POSIX ctypes has no WinDLL; installing the fail-closed sentinel keeps
+            # the synthetic suite runnable there while still rejecting native calls.
+            create=True,
         ).start()
 
     def dependencies(self):

@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -572,6 +573,42 @@ class OfflineSuiteSelectionTests(unittest.TestCase):
                     runner_command[runner_command.index("--allow-software-script-tests") + 1 :],
                     expected,
                 )
+
+
+class SoftwareFixturePortabilityTests(unittest.TestCase):
+    def test_synthetic_fixture_runs_without_ctypes_windll(self) -> None:
+        """A POSIX ctypes has no WinDLL; the fixture must still install its sentinel."""
+        script = "\n".join(
+            [
+                "import ctypes, sys, unittest",
+                "tests, src = sys.argv[1:3]",
+                "sys.path[:0] = [src, tests]",
+                "del ctypes.WinDLL",
+                "from software_fixtures import SoftwareCase",
+                "class Guarded(SoftwareCase):",
+                "    def test_native_identity_stays_blocked(self):",
+                "        with self.assertRaisesRegex(",
+                "            AssertionError, 'Unexpected native identity/pipe API'",
+                "        ):",
+                "            ctypes.WinDLL('kernel32')",
+                "result = unittest.TextTestRunner(verbosity=0).run(",
+                "    unittest.TestLoader().loadTestsFromTestCase(Guarded)",
+                ")",
+                "print('windll_after_cleanup=%r' % hasattr(ctypes, 'WinDLL'))",
+                "raise SystemExit(0 if result.wasSuccessful() else 1)",
+            ]
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(REPO_ROOT / "tests"), str(REPO_ROOT / "src")],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("windll_after_cleanup=False", completed.stdout)
 
 
 class StdioContractEvaluationTests(unittest.TestCase):
