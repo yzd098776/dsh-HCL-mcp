@@ -30,7 +30,7 @@ dsh plugin --profile desktop add dsh-mcp-hcl   # register the bundle in a profil
 ```
 
 Or from a checkout of this repository: `dsh plugin --profile desktop add .`
-From a packed tarball: `dsh plugin --profile desktop add dsh-mcp-hcl-0.5.0.tgz`.
+From a packed tarball: `dsh plugin --profile desktop add dsh-mcp-hcl-0.6.0.tgz`.
 
 Then edit the generated row in
 `<DSH_HOME>\profiles\<profile>\cordis.patch.yml` (or the bundle copy before

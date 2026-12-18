@@ -7,6 +7,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from mcp_hcl import __version__
 from mcp_hcl.lab_bundle import (
     WIRED_REQUEST,
     WIRELESS_SPEC,
@@ -16,7 +17,7 @@ from mcp_hcl.lab_bundle import (
 )
 
 
-def wheel(path, version="0.5.0"):
+def wheel(path, version=__version__):
     with zipfile.ZipFile(path, "w") as z:
         z.writestr(
             "mcp_hcl-" + version + ".dist-info/METADATA",
@@ -28,7 +29,7 @@ class Bundle050Tests(unittest.TestCase):
     def test_prepare_audit_retry_and_artifact_tampering(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            archive = root / "mcp_hcl-0.5.0-py3-none-any.whl"
+            archive = root / f"mcp_hcl-{__version__}-py3-none-any.whl"
             wheel(archive)
             before = archive.read_bytes()
             first = prepare_bundle(archive, root / "out", "Acceptance", "key")

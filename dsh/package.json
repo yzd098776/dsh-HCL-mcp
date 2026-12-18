@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-hcl",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "DeepSeek Harness bundle that registers the MCP_HCL stdio server: HCL (H3C Cloud Lab) topology planning, staged project artifacts, live readback and gated device control as mcp__hcl__* tools.",
   "license": "MIT",
   "keywords": [

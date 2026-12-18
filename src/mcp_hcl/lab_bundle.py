@@ -73,7 +73,7 @@ HCL environment. Vendor binaries, disks and complete manuals are not included.
 
 1. Create a local venv with Python 3.11+ and install the tested dependencies:
    `python -m pip install -r requirements-tested.txt`
-   `python -m pip install --no-deps wheels/mcp_hcl-0.5.0-py3-none-any.whl`
+   `python -m pip install --no-deps wheels/mcp_hcl-0.6.0-py3-none-any.whl`
 2. Run `mcp-hcl-lab preflight --installation ACTUAL_HCL_DIRECTORY`.
    This is observation only, not a pass for a real guest/console.
 3. Manually prepare real model templates and start the isolated guests in HCL.

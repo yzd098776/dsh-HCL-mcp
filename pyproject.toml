@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-hcl"
-version = "0.5.0"
+version = "0.6.0"
 description = "Agent-neutral MCP server for strict offline HCL planning, artifacts and gated control"
 readme = "README.md"
 license = "MIT"

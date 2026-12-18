@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
 ### Added
 
 - **Offline maintenance CLI** `mcp-hcl-project` (`preflight` / `restage`): a
@@ -16,6 +18,26 @@ All notable changes to this project are documented here. The format follows
   receipts/bindings as credentials, keeps `runtime_verified=false`, and leaves
   runtime identity binding to the existing P0 `RuntimeBinding` on console
   attach. See `docs/offline-api.md`.
+- Added a durable deployment journal and recovery inspection. Incomplete
+  command outcomes remain unknown until an operator reconciles current state.
+- Added verified wheel and sdist installation checks before release, plus
+  cross-platform offline CI for Windows and Linux on Python 3.11 and 3.12.
+  Each release artifact is installed non-editable into a fresh virtual
+  environment outside the source tree and must serve the 55-tool / 6-resource
+  contract, complete an offline planning call, refuse the three live-write
+  tools under the default gate and pass `pip check` before publishing.
+- Added tested dependency constraints, reproducible CI evidence, and an isolated
+  DeepSeek Harness 0.3.0-rc.2 bundle/stdio compatibility check.
+
+### Changed
+
+- Unified live-target identity checks across the console and deployment paths.
+- Added Python 3.11 compatibility for Windows named-pipe I/O and junction
+  detection.
+- Hardened release publishing so a matching bare `vX.Y.Z` tag and one
+  consistent package version are required before publishing.
+- Declared the tested DeepSeek Harness range explicitly as `engines.dsh`
+  `^0.3.0-rc.2` in both bundle manifests.
 
 ### Fixed
 
@@ -24,10 +46,36 @@ All notable changes to this project are documented here. The format follows
   configuration, so it is classified as device-mutating/destructive.
   Counts are now **24 read-only / 15 destructive device-mutating / 16 other**
   (the 0.5.0 release note recorded 14/17 before this correction).
+- Fixed POSIX cleanup of read-only staged trees, with symlinks removed without
+  traversing their targets.
 - Removed documentation dependencies on untracked scratch scripts and stale
   dated counts; docs now describe the repository-tracked verification entry
   points and clearly separate historical live-HCL observations from the
   offline checks run for this change.
+
+### Upgrading from 0.5.0
+
+- Upgrade the Python package with `pip install --upgrade mcp-hcl==0.6.0` (or
+  `pipx upgrade mcp-hcl`). The wheel, sdist and both bundle manifests report
+  `0.6.0`; install the matching `dsh-mcp-hcl@0.6.0` bundle from this
+  repository (or its packed tarball) for Harness, since `dsh/` is not part of
+  the PyPI distribution.
+- The public MCP surface is unchanged at **55 tools / 6 resources**, and live
+  writes remain disabled by default (`MCP_HCL_ALLOW_LIVE_WRITE`). No tool was
+  added, removed or renamed.
+- Permission prompts, allowlists and audit rules that depend on tool safety
+  annotations must adopt the corrected split: `hcl_backup_config` is now
+  device-mutating/destructive, so the counts are **24 read-only / 15
+  destructive device-mutating / 16 other**.
+- The new optional `mcp-hcl-project` CLI provides read-only `preflight` and
+  identity-preserving `restage` after an HCL restart. It never rewrites the
+  original project or an existing stage and never marks a stage as
+  runtime-verified; live runtime identity binding on console attach is
+  unchanged.
+- `full_live_gate_passed` remains false. This release adds offline software and
+  artifact evidence only; no new real HCL, VM or device verification is
+  claimed, and the real-machine observations in the 0.5.0 notes remain
+  historical.
 
 ## [0.5.0] - 2026-10-21
 
@@ -50,7 +98,7 @@ and the bundle in `dsh/` is installed from the repository checkout.
   `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`
   (24 read-only, 14 destructive device-mutating, 17 other), validated against
   the advertised inventory by `tests/test_mcp_contract.py`.
-  (Superseded by the Unreleased annotation correction: the counts are now
+  (Superseded by the 0.6.0 annotation correction: the counts are now
   24 read-only / 15 destructive device-mutating / 16 other.)
 - **Harness schema projection** (`MCP_HCL_SCHEMA_MODE=dsh`): tools/list is
   projected to the schema keywords the Harness validator accepts (254 KB →

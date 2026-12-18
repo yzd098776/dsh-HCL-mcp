@@ -1,6 +1,6 @@
 # MCP_HCL 当前交接
 
-本仓库是面向 DeepSeek Harness 的 MCP_HCL 适配版本（版本 `0.5.0`，MIT）。当前
+本仓库是面向 DeepSeek Harness 的 MCP_HCL 适配版本（版本 `0.6.0`，MIT）。当前
 公开接口为 **55 工具 / 6 资源**，完整交付仍为 **Incomplete**，
 `full_live_gate_passed=false`。使用入口见 [README](README.md)，文档索引见
 [docs/README.md](docs/README.md)，发布历史见 [CHANGELOG.md](CHANGELOG.md)。

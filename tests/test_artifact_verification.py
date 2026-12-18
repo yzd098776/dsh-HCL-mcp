@@ -320,7 +320,7 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_project_version_matches_package_and_manifests(self) -> None:
         version = verifier.read_project_version(REPO_ROOT)
-        self.assertEqual(version, "0.5.0")
+        self.assertEqual(version, "0.6.0")
         init_source = (REPO_ROOT / "src" / "mcp_hcl" / "__init__.py").read_text(encoding="utf-8")
         package_version = re.search(r'__version__ = "([^"]+)"', init_source)
         self.assertIsNotNone(package_version)
@@ -432,7 +432,7 @@ class ArtifactVerifierTests(unittest.TestCase):
         self.assertEqual(
             verifier.validate_probe_result(
                 document,
-                version="0.5.0",
+                version=verifier.read_project_version(REPO_ROOT),
                 contract=verifier.load_contract(REPO_ROOT),
                 venv_prefix=document["prefix"],
             ),
@@ -441,6 +441,7 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_validate_probe_result_rejects_source_import_and_fake_pass(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         cases = []
         shadowed = copy.deepcopy(probe_document())
         shadowed["import_path"] = str(REPO_ROOT / "src" / "mcp_hcl" / "__init__.py")
@@ -463,7 +464,7 @@ class ArtifactVerifierTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 violations = verifier.validate_probe_result(
                     document,
-                    version="0.5.0",
+                    version=version,
                     contract=contract,
                     venv_prefix=document["prefix"],
                 )
@@ -474,12 +475,13 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_validate_probe_result_rejects_incomplete_check_set(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         document = probe_document()
 
         missing = copy.deepcopy(document)
         missing["checks"] = missing["checks"][:-1]
         violations = verifier.validate_probe_result(
-            missing, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            missing, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any("missing probe checks" in violation for violation in violations), violations
@@ -488,7 +490,7 @@ class ArtifactVerifierTests(unittest.TestCase):
         duplicate = copy.deepcopy(document)
         duplicate["checks"].append(copy.deepcopy(duplicate["checks"][0]))
         violations = verifier.validate_probe_result(
-            duplicate, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            duplicate, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any("duplicate probe checks" in violation for violation in violations), violations
@@ -497,7 +499,7 @@ class ArtifactVerifierTests(unittest.TestCase):
         failed = copy.deepcopy(document)
         failed["checks"][3]["passed"] = False
         violations = verifier.validate_probe_result(
-            failed, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            failed, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any("failed probe checks" in violation for violation in violations), violations
@@ -505,10 +507,11 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_validate_probe_result_rejects_inherited_site_packages(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         document = probe_document()
         document["pyvenv_include_system_site_packages"] = "true"
         violations = verifier.validate_probe_result(
-            document, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            document, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any("inherits system site packages" in violation for violation in violations),
@@ -517,20 +520,22 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_validate_probe_result_rejects_incomplete_write_gate(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         document = probe_document()
         document["stdio"]["write_gate"].pop("hcl_console_exec")
         violations = verifier.validate_probe_result(
-            document, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            document, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(any("write gate" in violation for violation in violations), violations)
 
     def test_validate_probe_result_rejects_missing_project_console_entry_point(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         document = probe_document()
         document["console_scripts"].pop("mcp-hcl-project")
         document["console_script_paths"].pop("mcp-hcl-project")
         violations = verifier.validate_probe_result(
-            document, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            document, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any("console entry point 'mcp-hcl-project'" in violation for violation in violations),
@@ -546,6 +551,7 @@ class ArtifactVerifierTests(unittest.TestCase):
 
     def test_validate_probe_result_rejects_missing_raw_fields(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         document = probe_document()
         cases = []
 
@@ -568,12 +574,13 @@ class ArtifactVerifierTests(unittest.TestCase):
         for candidate, expected in cases:
             with self.subTest(expected=expected):
                 violations = verifier.validate_probe_result(
-                    candidate, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+                    candidate, version=version, contract=contract, venv_prefix=document["prefix"]
                 )
                 self.assertTrue(any(expected in violation for violation in violations), violations)
 
     def test_validate_probe_result_rejects_incomplete_or_failing_help_smoke(self) -> None:
         contract = verifier.load_contract(REPO_ROOT)
+        version = verifier.read_project_version(REPO_ROOT)
         document = probe_document()
 
         truncated = copy.deepcopy(document)
@@ -581,7 +588,7 @@ class ArtifactVerifierTests(unittest.TestCase):
             "mcp-hcl-project"
         ][:1]
         violations = verifier.validate_probe_result(
-            truncated, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            truncated, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any(
@@ -594,7 +601,7 @@ class ArtifactVerifierTests(unittest.TestCase):
         missing = copy.deepcopy(document)
         del missing["console_script_help"]
         violations = verifier.validate_probe_result(
-            missing, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            missing, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any(
@@ -608,7 +615,7 @@ class ArtifactVerifierTests(unittest.TestCase):
         failing["console_script_help"]["mcp-hcl-project"][1]["returncode"] = 1
         failing["console_script_help"]["mcp-hcl-project"][1]["ok"] = False
         violations = verifier.validate_probe_result(
-            failing, version="0.5.0", contract=contract, venv_prefix=document["prefix"]
+            failing, version=version, contract=contract, venv_prefix=document["prefix"]
         )
         self.assertTrue(
             any("help smoke for 'mcp-hcl-project' failed" in violation for violation in violations),

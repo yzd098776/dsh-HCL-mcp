@@ -1,6 +1,6 @@
 {
   "contract_version": 2,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "tools": {
     "hcl_capabilities": {
       "additionalProperties": false,
